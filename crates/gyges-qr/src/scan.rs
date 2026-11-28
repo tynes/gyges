@@ -106,16 +106,17 @@ impl Scanner {
     /// Take one decoded text. `Some(payload)` once the answer is complete.
     pub fn take(&mut self, text: &str) -> Option<Vec<u8>> {
         let frame = text.trim().to_ascii_lowercase();
-        if ur_type_of(&frame) != Some(self.expected.as_str()) {
+        let ur_type = ur_type_of(&frame)?;
+        if ur_type != self.expected.as_str() {
             return None;
         }
         self.progress.taken += 1;
-        if self.asm.receive(&frame).is_err() {
+        if self.asm.receive_normalized(&frame, ur_type).is_err() {
             self.misfits += 1;
             if self.misfits >= RESET_AFTER {
                 self.asm = Assembler::new();
                 self.misfits = 0;
-                let _ = self.asm.receive(&frame);
+                let _ = self.asm.receive_normalized(&frame, ur_type);
             }
         } else {
             self.misfits = 0;
@@ -254,7 +255,7 @@ mod tests {
         fn next_frame(&mut self) -> Result<LumaFrame, QrError> {
             self.0
                 .next()
-                .ok_or_else(|| QrError::Ur("the recording ended".into()))
+                .ok_or_else(|| QrError::Source("the recording ended".into()))
         }
     }
 

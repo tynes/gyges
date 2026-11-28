@@ -102,12 +102,10 @@ impl AgentBackend for StubBackend {
     }
 }
 
-/// The bar's state.
+/// The bar's state. Focus is owned by [`super::app::Overlay::Agent`].
 #[derive(Debug, Default)]
 pub struct AgentPane {
     pub input: String,
-    /// Keys go to the bar (`/` focuses, `Esc` leaves).
-    pub focused: bool,
     pub turns: Vec<Turn>,
     /// A request is out.
     pub busy: bool,
@@ -123,12 +121,8 @@ impl AgentPane {
     }
 
     /// Rows the bar takes: one, plus the transcript while focused.
-    pub fn height(&self, room: u16) -> u16 {
-        if self.focused {
-            (room / 3).clamp(3, 12)
-        } else {
-            1
-        }
+    pub fn height(&self, room: u16, focused: bool) -> u16 {
+        if focused { (room / 3).clamp(3, 12) } else { 1 }
     }
 }
 
@@ -145,15 +139,15 @@ fn turn_line(t: &Turn) -> Line<'static> {
     }
 }
 
-pub fn draw(f: &mut Frame, area: Rect, pane: &AgentPane) {
+pub fn draw(f: &mut Frame, area: Rect, pane: &AgentPane, focused: bool) {
     let prompt = Line::from(vec![
-        Span::styled("agent › ", if pane.focused { key_style() } else { dim() }),
-        if pane.input.is_empty() && !pane.focused {
+        Span::styled("agent › ", if focused { key_style() } else { dim() }),
+        if pane.input.is_empty() && !focused {
             Span::styled(format!("press / to ask ({})", pane.backend_name), dim())
         } else {
             Span::raw(pane.input.clone())
         },
-        if pane.focused && !pane.busy {
+        if focused && !pane.busy {
             Span::styled("▏", key_style())
         } else {
             Span::raw("")
@@ -164,7 +158,7 @@ pub fn draw(f: &mut Frame, area: Rect, pane: &AgentPane) {
             Span::raw("")
         },
     ]);
-    if !pane.focused {
+    if !focused {
         f.render_widget(Paragraph::new(prompt), area);
         return;
     }
@@ -237,7 +231,7 @@ mod tests {
             press(&mut app, KeyCode::Char(c));
         }
         // Keys typed into the bar are not hotkeys.
-        assert!(app.send.is_none() && !app.quit);
+        assert!(app.send_stage().is_none() && !app.quit);
         press(&mut app, KeyCode::Enter);
         let acts = app.take_actions();
         assert_eq!(
@@ -262,7 +256,7 @@ mod tests {
             "{s}"
         );
         press(&mut app, KeyCode::Esc);
-        assert!(!app.agent.focused);
+        assert!(!app.agent_focused());
         press(&mut app, KeyCode::Char('q'));
         assert!(app.quit, "hotkeys again once the bar is left");
     }
@@ -285,7 +279,7 @@ mod tests {
         // The form is open and filled; nothing was proposed, confirmed or
         // signed, and no action went out.
         assert!(app.take_actions().is_empty());
-        match &app.send {
+        match app.send_stage() {
             Some(Stage::Form(f)) => {
                 assert_eq!(
                     (f.to.as_str(), f.amount.as_str(), f.memo.as_str()),
@@ -295,7 +289,7 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert!(!app.agent.focused, "the form has the keys now");
+        assert!(!app.agent_focused(), "the form has the keys now");
         assert!(app.toasts.iter().any(|t| t.text.contains("review")));
     }
 
@@ -309,6 +303,6 @@ mod tests {
             text: "ok".into(),
             draft: Some(SendDraft::default()),
         })));
-        assert!(app.send.is_none());
+        assert!(app.send_stage().is_none());
     }
 }

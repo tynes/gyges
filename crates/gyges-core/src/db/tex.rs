@@ -86,16 +86,13 @@ fn ids_in(db: &Db<'_>, states: &[TexState]) -> Result<Vec<[u8; 32]>, DbError> {
     hex_ids
         .iter()
         .map(|h| {
-            hex::decode(h)
-                .ok()
-                .and_then(|b| <[u8; 32]>::try_from(b).ok())
-                .ok_or_else(|| {
-                    DbError::Sqlite(rusqlite::Error::FromSqlConversionFailure(
-                        0,
-                        rusqlite::types::Type::Text,
-                        format!("malformed step-1 txid {h:?}").into(),
-                    ))
-                })
+            crate::decode_hex_32(h).ok_or_else(|| {
+                DbError::Sqlite(rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    format!("malformed step-1 txid {h:?}").into(),
+                ))
+            })
         })
         .collect()
 }

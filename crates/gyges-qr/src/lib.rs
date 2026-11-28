@@ -49,6 +49,9 @@ pub enum QrError {
     UnsupportedType(String),
     #[error("bad CBOR payload: {0}")]
     Cbor(String),
+    /// Camera or other frame source failure.
+    #[error("{0}")]
+    Source(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }

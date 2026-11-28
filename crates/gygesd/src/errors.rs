@@ -2,8 +2,9 @@
 //! dispatches on (docs/interface.md API §3).
 
 use gyges_chain::ChainError;
-use gyges_core::vault::{self, VaultError};
-use gyges_core::{BirthdayError, RegistryError, TxError};
+use gyges_core::db::DbError;
+use gyges_core::vault::VaultError;
+use gyges_core::{AddressError, BirthdayError, HistoryError, PcztError, RegistryError, TxError};
 use gyges_proto::v1::{ErrorReason, GygesError};
 use tonic::Status;
 
@@ -22,6 +23,92 @@ impl<T> ForKey<T> for Result<T, VaultError> {
     fn for_key(self, key_id: &str) -> Result<T, Status> {
         self.map_err(|e| vault_error(e, key_id).into_status())
     }
+}
+
+impl<T> ForKey<T> for Result<T, AddressError> {
+    fn for_key(self, key_id: &str) -> Result<T, Status> {
+        self.map_err(|e| address_error(e, key_id).into_status())
+    }
+}
+
+impl<T> ForKey<T> for Result<T, HistoryError> {
+    fn for_key(self, key_id: &str) -> Result<T, Status> {
+        self.map_err(|e| history_error(e, key_id).into_status())
+    }
+}
+
+impl<T> ForKey<T> for Result<T, PcztError> {
+    fn for_key(self, key_id: &str) -> Result<T, Status> {
+        self.map_err(|e| pczt_error(e, key_id).into_status())
+    }
+}
+
+impl<T> ForKey<T> for Result<T, DbError> {
+    fn for_key(self, key_id: &str) -> Result<T, Status> {
+        self.map_err(|e| db_error(e, key_id).into_status())
+    }
+}
+
+impl<T> ForKey<T> for Result<T, Status> {
+    fn for_key(self, _key_id: &str) -> Result<T, Status> {
+        self
+    }
+}
+
+pub(crate) fn address_error(e: AddressError, key_id: &str) -> GygesError {
+    let err = match e {
+        AddressError::NotSynced(detail) => GygesError::new(ErrorReason::NotSynced, detail),
+        AddressError::InvalidArgument(detail) => {
+            GygesError::new(ErrorReason::InvalidArgument, detail)
+        }
+        AddressError::UnsupportedPool(detail) => {
+            GygesError::new(ErrorReason::UnsupportedPool, detail)
+        }
+        AddressError::Internal(detail) => {
+            tracing::error!(key_id, "address engine failure");
+            tracing::debug!(key_id, error = %detail, "address engine failure detail");
+            GygesError::new(ErrorReason::Internal, detail)
+        }
+    };
+    err.with_key(key_id)
+}
+
+pub(crate) fn history_error(e: HistoryError, key_id: &str) -> GygesError {
+    let err = match e {
+        HistoryError::InvalidArgument(detail) => {
+            GygesError::new(ErrorReason::InvalidArgument, detail)
+        }
+        HistoryError::Internal(detail) => {
+            tracing::error!(key_id, "history query failure");
+            tracing::debug!(key_id, error = %detail, "history query failure detail");
+            GygesError::new(ErrorReason::Internal, detail)
+        }
+    };
+    err.with_key(key_id)
+}
+
+pub(crate) fn pczt_error(e: PcztError, key_id: &str) -> GygesError {
+    let err = match e {
+        PcztError::InvalidArgument(detail) => GygesError::new(ErrorReason::InvalidArgument, detail),
+        PcztError::Internal(detail) => {
+            tracing::error!(key_id, "pczt I/O failure");
+            tracing::debug!(key_id, error = %detail, "pczt I/O failure detail");
+            GygesError::new(ErrorReason::Internal, detail)
+        }
+    };
+    err.with_key(key_id)
+}
+
+pub(crate) fn db_error(e: DbError, key_id: &str) -> GygesError {
+    let err = match e {
+        DbError::NotFound { .. } => GygesError::new(ErrorReason::InvalidArgument, e.to_string()),
+        other => {
+            tracing::error!(key_id, "wallet database failure");
+            tracing::debug!(key_id, error = %other, "wallet database failure detail");
+            GygesError::new(ErrorReason::Internal, other.to_string())
+        }
+    };
+    err.with_key(key_id)
 }
 
 /// `TxError` → the typed error (docs/interface.md API §3).
@@ -91,6 +178,10 @@ pub(crate) fn vault_error(e: VaultError, key_id: &str) -> GygesError {
             ErrorReason::InvalidArgument,
             "this profile has no seed on disk and cannot be unlocked",
         ),
+        VaultError::Mnemonic(m) => GygesError::new(
+            ErrorReason::InvalidArgument,
+            format!("invalid mnemonic: {m}"),
+        ),
         other => {
             tracing::error!(error = %other, key_id, "vault failure");
             GygesError::new(ErrorReason::Internal, other.to_string())
@@ -114,18 +205,7 @@ pub(crate) fn registry_error(e: RegistryError) -> GygesError {
         }
         R::NotFound(id) => GygesError::new(ErrorReason::KeyNotFound, "no such key").with_key(id),
         R::NoDefault => GygesError::new(ErrorReason::KeyNotFound, "no default key; pass --key"),
-        R::Vault {
-            key_id,
-            source: vault::VaultError::WrongPassphrase,
-        } => GygesError::new(ErrorReason::InvalidPassphrase, "wrong passphrase").with_key(key_id),
-        R::Vault {
-            key_id,
-            source: vault::VaultError::Mnemonic(m),
-        } => GygesError::new(
-            ErrorReason::InvalidArgument,
-            format!("invalid mnemonic: {m}"),
-        )
-        .with_key(key_id),
+        R::Vault { key_id, source } => vault_error(source, &key_id),
         R::Invalid(detail) => GygesError::new(ErrorReason::InvalidArgument, detail),
         other => {
             // Paths and SQLite messages, never key material.
@@ -239,7 +319,7 @@ mod tests {
         assert_eq!(
             registry_error(RegistryError::Vault {
                 key_id: "a".into(),
-                source: vault::VaultError::WrongPassphrase
+                source: VaultError::WrongPassphrase
             })
             .reason(),
             ErrorReason::InvalidPassphrase

@@ -9,11 +9,14 @@ use anyhow::anyhow;
 use clap::{Args, Subcommand};
 use gyges_proto::uds;
 use gyges_proto::v1::{
-    FallbackTrust, GetInfoResponse, LogEntry, LogLevel, ShutdownRequest, StreamLogsRequest,
-    TorState,
+    FallbackTrust, GetInfoResponse, LogEntry, ShutdownRequest, StreamLogsRequest,
 };
 
 use crate::client::Ctx;
+use crate::display::{
+    fallback_route, fallback_trust_name, key_lock_summary, log_level_tag, mode_name,
+    tor_state_summary,
+};
 use crate::exit::CliError;
 use crate::output::format_unix;
 
@@ -207,6 +210,27 @@ fn spawn_error(bin: &Path, e: std::io::Error) -> CliError {
     .into()
 }
 
+/// Wait until `socket` stops accepting connections (and, when `wait_for_unlink`
+/// is true, disappears from disk). Returns `true` if closed before `timeout`.
+pub async fn wait_for_socket_closed(
+    socket: &Path,
+    timeout: Duration,
+    poll: Duration,
+    wait_for_unlink: bool,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let open = uds::probe(socket).await.is_ok() || (wait_for_unlink && socket.exists());
+        if !open {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
+
 async fn stop(ctx: &Ctx, force: bool) -> Result<(), CliError> {
     let mut conn = ctx.connect().await?;
     let resp = conn
@@ -217,16 +241,19 @@ async fn stop(ctx: &Ctx, force: bool) -> Result<(), CliError> {
     // Wait for the socket to go away (the listener, then the file the
     // daemon unlinks on its way out) so that `stop && start` works in
     // scripts and "stopped" means the file is gone.
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while uds::probe(&ctx.socket).await.is_ok() || ctx.socket.exists() {
-        if Instant::now() > deadline {
-            return Err(anyhow!(
-                "gygesd acknowledged the shutdown but {} is still open after 60s",
-                ctx.socket.display()
-            )
-            .into());
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    if !wait_for_socket_closed(
+        &ctx.socket,
+        Duration::from_secs(60),
+        Duration::from_millis(50),
+        true,
+    )
+    .await
+    {
+        return Err(anyhow!(
+            "gygesd acknowledged the shutdown but {} is still open after 60s",
+            ctx.socket.display()
+        )
+        .into());
     }
     ctx.report(&resp, || {
         eprintln!("gygesd stopped");
@@ -301,27 +328,19 @@ pub fn render_status(info: &GetInfoResponse) -> String {
     let _ = writeln!(
         s,
         "  tor:          {}",
-        match tor.state() {
-            // Tor configured but not needed yet (it bootstraps on the first backfill).
-            TorState::Unspecified => "not started".to_string(),
-            TorState::Disabled => "disabled".to_string(),
-            TorState::Bootstrapping => format!("bootstrapping {}%", tor.bootstrap_percent),
-            TorState::Ready => "ready".to_string(),
-            TorState::Failed => format!("failed ({})", tor.last_error),
-        }
+        tor_state_summary(&tor, "not started")
     );
     match &info.fallback {
         Some(f) if f.enabled => {
+            let trust = match f.trust() {
+                FallbackTrust::Untrusted => "UNTRUSTED",
+                other => fallback_trust_name(other),
+            };
             let _ = writeln!(
                 s,
-                "  fallback:     {} ({}, trust: {})",
+                "  fallback:     {} ({}, trust: {trust})",
                 f.grpc_url,
-                if f.use_tor { "over Tor" } else { "direct" },
-                match f.trust() {
-                    FallbackTrust::Verified => "verified",
-                    FallbackTrust::Untrusted => "UNTRUSTED",
-                    _ => "untested",
-                }
+                fallback_route(f.use_tor)
             );
         }
         _ => {
@@ -348,8 +367,8 @@ pub fn render_status(info: &GetInfoResponse) -> String {
                 s,
                 "    {:<16} {:<12} {:<8} birthday {} scanned {}{}{}",
                 k.key_id,
-                crate::key::mode_name(k.signing_mode()),
-                if k.locked { "locked" } else { "UNLOCKED" },
+                mode_name(k.signing_mode()),
+                key_lock_summary(k, false),
                 k.birthday_height,
                 k.scanned_tip,
                 if k.highest_scanned > k.scanned_tip {
@@ -391,14 +410,7 @@ async fn logs(ctx: &Ctx, follow: bool, lines: u32, audit: bool) -> Result<(), Cl
 
 fn render_log(e: &LogEntry) -> String {
     let secs = e.timestamp_unix_ms.div_euclid(1000);
-    let level = match e.level() {
-        LogLevel::Unspecified => "?????",
-        LogLevel::Error => "ERROR",
-        LogLevel::Warn => " WARN",
-        LogLevel::Info => " INFO",
-        LogLevel::Debug => "DEBUG",
-        LogLevel::Trace => "TRACE",
-    };
+    let level = log_level_tag(e.level()).unwrap_or("?????");
     let mut s = format!("{} {level} {}: {}", format_unix(secs), e.target, e.message);
     for (k, v) in &e.fields {
         let _ = write!(s, " {k}={v}");

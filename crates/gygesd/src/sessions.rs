@@ -12,7 +12,6 @@ use std::time::Duration;
 use age::secrecy::SecretString;
 use gyges_core::KeyEntry;
 use gyges_core::db::sessions::{self, SessionState};
-use gyges_core::tx::{self as core_tx, TxError};
 use gyges_proto::v1::{
     self, AbortSigningSessionRequest, ErrorReason, GygesError, ListSigningSessionsRequest,
     ListSigningSessionsResponse, SessionPurpose, SessionStatus, SignatureKind, SigningSession,
@@ -182,6 +181,45 @@ impl SessionHub {
     }
 }
 
+/// Outcome of awaiting a passphrase signing session.
+pub(crate) enum SessionWait {
+    Key(Box<UnifiedSpendingKey>),
+    Aborted,
+    Expired,
+}
+
+impl SessionHub {
+    /// Wait up to `ttl` for a passphrase session to be satisfied, aborted, or
+    /// expire. Disarms `guard` before returning on any of those outcomes.
+    pub(crate) async fn await_key(
+        &self,
+        session_id: &str,
+        rx: oneshot::Receiver<UnifiedSpendingKey>,
+        ttl: Duration,
+        guard: SessionGuard,
+    ) -> SessionWait {
+        match tokio::time::timeout(ttl, rx).await {
+            Ok(Ok(usk)) => {
+                guard.disarm();
+                SessionWait::Key(Box::new(usk))
+            }
+            Ok(Err(_)) => {
+                guard.disarm();
+                SessionWait::Aborted
+            }
+            Err(_elapsed) => {
+                self.finish(
+                    session_id,
+                    SessionStatus::Expired,
+                    "no passphrase arrived in time",
+                );
+                guard.disarm();
+                SessionWait::Expired
+            }
+        }
+    }
+}
+
 /// Drop the oldest finished sessions beyond [`FINISHED_KEPT`].
 fn prune(all: &mut BTreeMap<String, Session>) {
     let mut finished: Vec<(i64, String)> = all
@@ -202,6 +240,7 @@ fn prune(all: &mut BTreeMap<String, Session>) {
 pub(crate) struct SessionGuard {
     hub: Arc<DaemonState>,
     session_id: String,
+    armed: bool,
 }
 
 impl SessionGuard {
@@ -209,21 +248,24 @@ impl SessionGuard {
         Self {
             hub: state.clone(),
             session_id: session_id.to_string(),
+            armed: true,
         }
     }
 
-    pub(crate) fn disarm(self) {
-        std::mem::forget(self);
+    pub(crate) fn disarm(mut self) {
+        self.armed = false;
     }
 }
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
-        self.hub.sessions.finish(
-            &self.session_id,
-            SessionStatus::Failed,
-            "the send was abandoned before a passphrase arrived",
-        );
+        if self.armed {
+            self.hub.sessions.finish(
+                &self.session_id,
+                SessionStatus::Failed,
+                "the send was abandoned before a passphrase arrived",
+            );
+        }
     }
 }
 
@@ -246,20 +288,14 @@ pub(crate) async fn satisfy_session(
     let key_id = state.sessions.key_of(&session_id).ok_or_else(not_found)?;
     let key = state.resolve_key(&key_id)?;
     let params = state.registry.params();
-    let account_index = key.profile().account_index;
+    let account_index = key.profile().account_index();
     let st = state.clone();
     let k = key.clone();
-    let usk = tokio::task::spawn_blocking(move || {
+    let usk = crate::blocking(move || {
         let entropy = st.vault.verify_passphrase(&k, passphrase)?;
-        Ok::<_, gyges_core::vault::VaultError>(core_tx::spending_key(
-            &params,
-            &entropy,
-            account_index,
-        ))
+        gyges_core::vault::spending_key(&params, &entropy, account_index)
     })
     .await
-    .map_err(|e| Status::internal(e.to_string()))?
-    .for_key(&key_id)?
     .for_key(&key_id)?;
     if !state.sessions.complete(&session_id, usk) {
         return Err(not_found());
@@ -318,11 +354,11 @@ pub(crate) async fn set_session_state(
     to: SessionState,
     txid: Option<[u8; 32]>,
     error: Option<&str>,
-) -> Result<(), TxError> {
+) -> Result<(), gyges_core::db::DbError> {
     let sid = session_id.to_string();
     let error = error.map(str::to_string);
     with_wallet(key, move |w| {
-        Ok(sessions::set_state(w, &sid, to, txid, error.as_deref())?)
+        sessions::set_state(w, &sid, to, txid, error.as_deref())
     })
     .await
 }
@@ -334,11 +370,11 @@ pub(crate) async fn leave_awaiting(
     session_id: &str,
     to: SessionState,
     error: Option<&str>,
-) -> Result<bool, TxError> {
+) -> Result<bool, gyges_core::db::DbError> {
     let sid = session_id.to_string();
     let error = error.map(str::to_string);
     with_wallet(key, move |w| {
-        Ok(sessions::leave_awaiting(w, &sid, to, error.as_deref())?)
+        sessions::leave_awaiting(w, &sid, to, error.as_deref())
     })
     .await
 }

@@ -10,16 +10,16 @@
 
 use std::fmt::Write as _;
 
-use clap::{Args, Subcommand, ValueEnum};
+use clap::{Args, Subcommand};
 use gyges_proto::v1::{
     AddressInfo, AddressKind, GetCurrentAddressRequest, InspectAddressRequest,
     InspectAddressResponse, Network, NewAddressRequest, Pool, Receiver,
 };
 
-use crate::balance::pool_name;
 use crate::client::{Conn, Ctx};
+pub use crate::display::ReceiverArg;
+use crate::display::{OutputPoolArg, pool_name};
 use crate::exit::CliError;
-use crate::output::to_json;
 
 #[derive(Debug, Subcommand)]
 pub enum AddressCmd {
@@ -37,28 +37,10 @@ pub enum AddressCmd {
 pub struct CurrentArgs {
     /// Only this pool's receiver, as an address of its own: sapling (zs), transparent (t), or ironwood (a unified address with only the Orchard receiver).
     #[arg(long, value_name = "POOL")]
-    pub pool: Option<crate::tx::OutputPoolArg>,
+    pub pool: Option<OutputPoolArg>,
     /// Also render a QR code of the address in the terminal (stderr).
     #[arg(long)]
     pub qr: bool,
-}
-
-/// A receiver named on the command line.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub enum ReceiverArg {
-    Orchard,
-    Sapling,
-    Transparent,
-}
-
-impl ReceiverArg {
-    fn to_proto(self) -> Pool {
-        match self {
-            ReceiverArg::Orchard => Pool::Orchard,
-            ReceiverArg::Sapling => Pool::Sapling,
-            ReceiverArg::Transparent => Pool::Transparent,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Args)]
@@ -78,7 +60,7 @@ pub async fn run(ctx: &Ctx, cmd: AddressCmd) -> Result<(), CliError> {
     let mut conn = ctx.connect().await?;
     match cmd {
         AddressCmd::Current(a) => {
-            let pool = a.pool.map(crate::tx::OutputPoolArg::to_proto);
+            let pool = a.pool.map(OutputPoolArg::to_proto);
             print_address(ctx, &current_address(ctx, &mut conn, pool).await?, a.qr)
         }
         AddressCmd::Qr { address } => {
@@ -162,14 +144,14 @@ fn invalid_address(resp: InspectAddressResponse) -> CliError {
 /// and the QR code when asked for, on stderr unless `-q`.
 fn print_address(ctx: &Ctx, info: &AddressInfo, qr: bool) -> Result<(), CliError> {
     if ctx.json {
-        println!("{}", to_json(info)?);
+        ctx.emit_json(info)?;
     } else {
         println!("{}", info.address);
         if !ctx.quiet {
             eprint!("{}", render_details(info));
         }
     }
-    if qr && !ctx.quiet {
+    if qr && !ctx.quiet && !ctx.json {
         eprint!("{}", qr_code(&info.address)?);
     }
     Ok(())

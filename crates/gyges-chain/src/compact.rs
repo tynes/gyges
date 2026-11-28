@@ -185,11 +185,18 @@ impl TransparentOutput {
 
 /// Every transparent output in `block`, in block order.
 pub fn transparent_outputs(block: &CompactBlock) -> Vec<TransparentOutput> {
-    let height = BlockHeight::from_u32(u32::try_from(block.height).unwrap_or(u32::MAX));
-    let block_hash = to_array(&block.hash);
+    let Ok(height) = u32::try_from(block.height) else {
+        return Vec::new();
+    };
+    let height = BlockHeight::from_u32(height);
+    let Ok(block_hash) = <[u8; 32]>::try_from(block.hash.as_slice()) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     for tx in &block.vtx {
-        let txid = to_array(&tx.txid);
+        let Ok(txid) = <[u8; 32]>::try_from(tx.txid.as_slice()) else {
+            continue;
+        };
         for (index, vout) in tx.vout.iter().enumerate() {
             out.push(TransparentOutput {
                 height,
@@ -253,15 +260,6 @@ fn write_compact_size(out: &mut Vec<u8>, n: usize) {
             out.extend_from_slice(&(n as u32).to_le_bytes());
         }
     }
-}
-
-/// `bytes` as an array, all zeroes unless it is exactly 32 bytes long.
-pub(crate) fn to_array(bytes: &[u8]) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    if bytes.len() == 32 {
-        out.copy_from_slice(bytes);
-    }
-    out
 }
 
 #[cfg(test)]

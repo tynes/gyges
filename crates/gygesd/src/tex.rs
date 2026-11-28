@@ -1,73 +1,56 @@
 //! The `TexQueue` driver (docs/architecture.md Components §2.1, §3.3; docs/interface.md API §6.5;
-//! docs/decisions.md Q-T1…T3) and the `ResumeTexTransfer` / `AbortTexTransfer`
-//! RPCs.
-//!
-//! One task per daemon. Every `tex.rebroadcast_interval`, and whenever a
-//! send or a resume wakes it, it asks the node about both transactions of
-//! every non-terminal row (`getrawtransaction`) and acts on the answer:
-//!
-//! * step 2 mined: the transfer is complete (`step2_mined`);
-//! * step 1 mined, step 2 missing: rebroadcast step 2 from the stored bytes,
-//!   or, past the expiry height, `step2_failed` for `tx resume` to rebuild;
-//! * step 1 in the mempool, step 2 missing: offer step 2 again (the node may
-//!   not chain mempool transactions; it will take it once step 1 is mined);
-//! * step 1 missing: rebroadcast it (a restart or a reorg lost it), or,
-//!   past the expiry height, `expired`; a rejection the node explains is
-//!   `failed` with its text.
-//!
-//! Mined heights are also handed to the wallet (`set_transaction_status`)
-//! as soon as the queue sees them, without waiting for the scheduler's
-//! `sync::Scheduler::check_status` pass, which records the node's answer for
-//! a fully transparent step 2 the scanner cannot see. Nothing here signs:
-//! both transactions were signed in the send's session, and a restart
-//! replays bytes, never keys (docs/testing.md §3 row 12).
+//! docs/decisions.md Q-T1…T3), the ZIP 320 send pipeline, and the
+//! `ResumeTexTransfer` / `AbortTexTransfer` RPCs.
 
-use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gyges_chain::{ChainBackend, ChainError, TxStatus, display_hash, parse_display_hash};
+use gyges_core::db::DbError;
 use gyges_core::db::tex::{self as core_tex, TexRow};
 use gyges_core::sync as core_sync;
 use gyges_core::tx::{self as core_tx, TxError};
 use gyges_core::{KeyEntry, TexState};
 use gyges_proto::v1::{
-    self, AbortTexTransferRequest, ErrorReason, GygesError, ResumeTexTransferRequest,
-    SessionStatus, TexQueueEntry,
+    self, AbortTexTransferRequest, ErrorReason, GygesError, ResumeTexTransferRequest, SendEvent,
+    SessionStatus, TexQueueEntry, send_event,
 };
 use prost::Message as _;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 use tonic::Status;
 use zcash_keys::keys::UnifiedSpendingKey;
 use zcash_protocol::consensus::BlockHeight;
 
 use crate::conn::ConnInfo;
-use crate::errors::{broadcast_error, tx_error};
+use crate::convert::proto_tex_row;
+use crate::errors::{broadcast_error, db_error, tx_error};
 use crate::keys::AUDIT_TARGET;
 use crate::service::{DaemonState, invalid, unix_now};
-use crate::tx;
-use crate::{wallet_rpc, with_wallet};
+use crate::sessions::{SessionGuard, SessionWait};
+use crate::tx::{self, Prepared};
+use crate::{read_rpc, wallet_rpc, with_reader, with_wallet};
 
 /// The queue's wake-up and the rows a `tx resume` is rebuilding.
 #[derive(Debug, Default)]
 pub(crate) struct TexHub {
     wake: Notify,
-    rebuilding: Mutex<BTreeSet<[u8; 32]>>,
+    rebuilding: crate::InFlightSet<[u8; 32]>,
 }
 
 impl TexHub {
-    /// Run a pass now rather than at the next interval.
     pub(crate) fn wake(&self) {
         self.wake.notify_one();
     }
 
-    fn rebuilding(&self) -> std::sync::MutexGuard<'_, BTreeSet<[u8; 32]>> {
-        crate::lock(&self.rebuilding)
+    fn claim_rebuild(&self, id: [u8; 32]) -> Option<crate::InFlightClaim<[u8; 32]>> {
+        self.rebuilding.claim(id)
+    }
+
+    fn is_rebuilding(&self, id: &[u8; 32]) -> bool {
+        self.rebuilding.contains(id)
     }
 }
 
-/// Rows the periodic pass looks at. `step2_failed` waits for `tx resume`
-/// and terminal rows are done.
 const ACTIVE: [TexState; 4] = [
     TexState::Built,
     TexState::Step1Broadcast,
@@ -102,11 +85,7 @@ pub(crate) async fn tick(state: &Arc<DaemonState>, chain: &dyn ChainBackend) {
         return;
     }
     for key in state.wallet_keys() {
-        let ids = match with_wallet(&key, |w| {
-            core_tex::list_ids(w, &ACTIVE).map_err(TxError::from)
-        })
-        .await
-        {
+        let ids = match with_reader(&key, |w| core_tex::list_ids(w, &ACTIVE)).await {
             Ok(ids) => ids,
             Err(e) => {
                 tracing::warn!(key_id = key.key_id(), error = %e, "tex queue: cannot list rows");
@@ -114,7 +93,7 @@ pub(crate) async fn tick(state: &Arc<DaemonState>, chain: &dyn ChainBackend) {
             }
         };
         for id in ids {
-            if state.tex.rebuilding().contains(&id) {
+            if state.tex.is_rebuilding(&id) {
                 continue;
             }
             if let Err(e) = drive(state, chain, &key, id).await {
@@ -124,24 +103,18 @@ pub(crate) async fn tick(state: &Arc<DaemonState>, chain: &dyn ChainBackend) {
     }
 }
 
-/// Why one row could not be driven this pass; retried next pass.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DriveError {
     #[error("{0}")]
-    Wallet(#[from] TxError),
+    Db(#[from] DbError),
     #[error("{0}")]
     Node(#[from] ChainError),
 }
 
-/// Whether a node's rejection text says it already has the transaction
-/// (`-27 transaction already in mempool`, `-27 transaction already in block
-/// chain`): a success for our purposes.
 pub(crate) fn already_known(text: &str) -> bool {
     text.contains("already")
 }
 
-/// Record a mined height in the wallet. Failures are logged only: the
-/// wallet may learn it from the scanner too.
 async fn mark_mined(key: &Arc<KeyEntry>, txid: [u8; 32], height: BlockHeight) {
     let status = TxStatus::Mined(height);
     let outcome = with_wallet(key, move |w| core_sync::record_status(w, txid, status)).await;
@@ -157,7 +130,7 @@ pub(crate) async fn set_state(
     error: Option<String>,
 ) -> Result<(), DriveError> {
     with_wallet(key, move |w| {
-        core_tex::set_state(w, id, state, error.as_deref()).map_err(TxError::from)
+        core_tex::set_state(w, id, state, error.as_deref())
     })
     .await?;
     tracing::info!(
@@ -175,24 +148,20 @@ async fn record_attempt(
 ) -> Result<(), DriveError> {
     let now = unix_now();
     with_wallet(key, move |w| {
-        core_tex::record_attempt(w, id, now, error.as_deref()).map_err(TxError::from)
+        core_tex::record_attempt(w, id, now, error.as_deref())
     })
     .await?;
     Ok(())
 }
 
-/// What one broadcast attempt came to.
 pub(crate) enum Offered {
     Accepted,
-    /// The node explained its refusal (`last_error` carries the text).
     Refused(String),
 }
 
-/// What the queue logs for a step it broadcast.
 const BY_QUEUE: &str = "tex step broadcast by the queue";
 
-/// Hand `raw` to the node and record the attempt on the row; an accepted
-/// step is logged as `logged`.
+/// Hand `raw` to the node and record the attempt on the row.
 pub(crate) async fn offer(
     chain: &dyn ChainBackend,
     key: &Arc<KeyEntry>,
@@ -224,15 +193,51 @@ pub(crate) async fn offer(
     }
 }
 
-/// Advance one row by what the node says (module docs).
+/// Shared step-1 offer transition used by both the live send pipeline and
+/// the periodic queue driver.
+async fn offer_step1_and_transition(
+    chain: &dyn ChainBackend,
+    key: &Arc<KeyEntry>,
+    id: [u8; 32],
+    raw: Vec<u8>,
+    logged: &str,
+) -> Result<Offered, DriveError> {
+    match offer(chain, key, id, raw, 1, logged).await? {
+        Offered::Accepted => {
+            set_state(key, id, TexState::Step1Broadcast, None).await?;
+            Ok(Offered::Accepted)
+        }
+        Offered::Refused(text) => {
+            set_state(key, id, TexState::Failed, Some(text.clone())).await?;
+            Ok(Offered::Refused(text))
+        }
+    }
+}
+
+/// Shared step-2 offer transition: advances to `Step2Broadcast` on acceptance.
+async fn offer_step2_and_transition(
+    chain: &dyn ChainBackend,
+    key: &Arc<KeyEntry>,
+    id: [u8; 32],
+    raw: Vec<u8>,
+    logged: &str,
+) -> Result<bool, DriveError> {
+    if let Offered::Accepted = offer(chain, key, id, raw, 2, logged).await? {
+        set_state(key, id, TexState::Step2Broadcast, None).await?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Advance one row by what the node says.
 async fn drive(
     state: &Arc<DaemonState>,
     chain: &dyn ChainBackend,
     key: &Arc<KeyEntry>,
     id: [u8; 32],
 ) -> Result<(), DriveError> {
-    let Some(row) = with_wallet(key, move |w| core_tex::get(w, id).map_err(TxError::from)).await?
-    else {
+    let Some(row) = with_reader(key, move |w| core_tex::get(w, id)).await? else {
         return Ok(());
     };
     if row.state.is_terminal() || row.state == TexState::Step2Failed {
@@ -291,11 +296,9 @@ async fn drive(
                     }
                 }
                 TxStatus::Unknown => {
-                    if let Offered::Accepted =
-                        offer(chain, key, id, row.step2_raw.clone(), 2, BY_QUEUE).await?
-                    {
-                        set_state(key, id, TexState::Step2Broadcast, None).await?;
-                    }
+                    let _ =
+                        offer_step2_and_transition(chain, key, id, row.step2_raw.clone(), BY_QUEUE)
+                            .await?;
                 }
                 TxStatus::Mined(_) => unreachable!("handled above"),
             }
@@ -315,17 +318,15 @@ async fn drive(
                 tracing::warn!(key_id = key.key_id(), "zip 320 transfer expired unmined");
                 return Ok(());
             }
-            match offer(chain, key, id, row.step1_raw.clone(), 1, BY_QUEUE).await? {
+            match offer_step1_and_transition(chain, key, id, row.step1_raw.clone(), BY_QUEUE)
+                .await?
+            {
                 Offered::Accepted => {
-                    set_state(key, id, TexState::Step1Broadcast, None).await?;
-                    if let Offered::Accepted =
-                        offer(chain, key, id, row.step2_raw.clone(), 2, BY_QUEUE).await?
-                    {
-                        set_state(key, id, TexState::Step2Broadcast, None).await?;
-                    }
+                    let _ =
+                        offer_step2_and_transition(chain, key, id, row.step2_raw.clone(), BY_QUEUE)
+                            .await?;
                 }
-                Offered::Refused(text) => {
-                    set_state(key, id, TexState::Failed, Some(text)).await?;
+                Offered::Refused(_) => {
                     tracing::warn!(
                         key_id = key.key_id(),
                         "the node refused zip 320 step 1; the transfer is failed (its text is in `tx sessions`)"
@@ -338,38 +339,193 @@ async fn drive(
 }
 
 // ---------------------------------------------------------------------------
-// Proto conversion and listing
+// Live ZIP 320 send pipeline
 // ---------------------------------------------------------------------------
 
-pub(crate) fn proto_state(s: TexState) -> v1::TexState {
-    match s {
-        TexState::Built => v1::TexState::Built,
-        TexState::Step1Broadcast => v1::TexState::Step1Broadcast,
-        TexState::Step2Broadcast => v1::TexState::Step2Broadcast,
-        TexState::Step1Mined => v1::TexState::Step1Mined,
-        TexState::Step2Mined => v1::TexState::Step2Mined,
-        TexState::Step2Failed => v1::TexState::Step2Failed,
-        TexState::Expired => v1::TexState::Expired,
-        TexState::Failed => v1::TexState::Failed,
-        TexState::Aborted => v1::TexState::Aborted,
+/// The ZIP 320 branch of `SendTransaction` (docs/architecture.md Components §3.3).
+pub(crate) async fn run_pipeline(
+    state: &Arc<DaemonState>,
+    prepared: &Prepared,
+    proposal: core_tx::SendProposal,
+    proto: v1::Proposal,
+    wait_for_mined: bool,
+    tx_ch: &mpsc::Sender<Result<SendEvent, Status>>,
+) -> Result<(), Status> {
+    let key = &prepared.key;
+    let key_id = key.key_id().to_string();
+
+    let usk = tx::obtain_key(state, prepared, &proto, tx_ch, 1, tx::signature_required).await?;
+    let chain = prepared.chain()?.clone();
+    let pools: Vec<(v1::Pool, u32)> = proto
+        .steps
+        .first()
+        .map(|s| {
+            s.inputs
+                .iter()
+                .filter(|i| i.pool() != v1::Pool::Transparent)
+                .map(|i| (i.pool(), i.count))
+                .collect()
+        })
+        .unwrap_or_default();
+    tx::emit_proving(tx_ch, &pools, false).await?;
+    let params = state.registry.params();
+    let provers = state.provers.clone();
+    let t0 = std::time::Instant::now();
+    let built = wallet_rpc(key, move |w| {
+        let account = core_tx::account_of(w)?;
+        core_tx::create_tex_transactions(w, &params, account, &proposal, usk, &provers)
+    })
+    .await?;
+    tracing::info!(
+        key_id,
+        ms = t0.elapsed().as_millis(),
+        "zip 320 transactions built"
+    );
+
+    let id = *built.step1_txid.as_ref();
+    let row = TexRow {
+        step1_txid: id,
+        step2_txid: *built.step2_txid.as_ref(),
+        proposal: proto.encode_to_vec(),
+        step1_raw: built.step1_raw.clone(),
+        step2_raw: built.step2_raw.clone(),
+        ephemeral_addr: built.ephemeral_addr.clone(),
+        recipient: built.recipient.clone(),
+        amount: built.amount,
+        expiry_height: built.expiry_height,
+        state: TexState::Built,
+        created_at: unix_now(),
+        last_attempt_at: None,
+        attempts: 0,
+        last_error: None,
+    };
+    wallet_rpc(key, move |w| core_tex::insert(w, &row)).await?;
+    tracing::info!(target: AUDIT_TARGET, key_id, event = "tex_queued");
+
+    struct WakeOnDrop<'a>(&'a TexHub);
+    impl Drop for WakeOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.wake();
+        }
     }
+    let _wake_queue = WakeOnDrop(&state.tex);
+    tx::emit_proving(tx_ch, &pools, true).await?;
+    tx::emit(tx_ch, send_event::Event::Signed(v1::StepSigned { step: 1 })).await?;
+    tx::emit(tx_ch, send_event::Event::Signed(v1::StepSigned { step: 2 })).await?;
+    let step1_hex = built.step1_txid.to_string();
+    let step2_hex = built.step2_txid.to_string();
+
+    let drive_err = |e: DriveError| match e {
+        DriveError::Db(e) => db_error(e, &key_id).into_status(),
+        DriveError::Node(e) => broadcast_error(e, &key_id).into_status(),
+    };
+
+    match offer_step1_and_transition(
+        chain.as_ref(),
+        key,
+        id,
+        built.step1_raw,
+        "transaction broadcast",
+    )
+    .await
+    {
+        Ok(Offered::Accepted) => {}
+        Ok(Offered::Refused(text)) => {
+            state.tex.wake();
+            return Err(drive_err(DriveError::Node(ChainError::Rejected(text))));
+        }
+        Err(e) => {
+            state.tex.wake();
+            return Err(drive_err(e));
+        }
+    }
+    tx::emit_broadcast(tx_ch, 1, step1_hex.clone()).await?;
+    tx::emit(
+        tx_ch,
+        send_event::Event::TexQueued(v1::TexQueued {
+            step1_txid: step1_hex.clone(),
+            step2_txid: step2_hex.clone(),
+        }),
+    )
+    .await?;
+
+    match offer_step2_and_transition(
+        chain.as_ref(),
+        key,
+        id,
+        built.step2_raw,
+        "transaction broadcast",
+    )
+    .await
+    {
+        Ok(true) => tx::emit_broadcast(tx_ch, 2, step2_hex.clone()).await?,
+        _ => {
+            tracing::warn!(
+                key_id,
+                "the node did not take zip 320 step 2 yet; the queue retries once step 1 is mined"
+            );
+        }
+    }
+    state.tex.wake();
+    state.sync.wake();
+
+    if wait_for_mined {
+        let mut step1_done = false;
+        loop {
+            let s1 = chain.transaction_status(id).await;
+            if let Ok(TxStatus::Mined(h)) = s1
+                && !step1_done
+            {
+                step1_done = true;
+                tx::emit_mined(tx_ch, 1, step1_hex.clone(), u32::from(h)).await?;
+            }
+            let row = read_rpc(key, move |w| core_tex::get(w, id)).await?;
+            let Some(row) = row else {
+                return Err(Status::internal("the tex queue row disappeared"));
+            };
+            match row.state {
+                TexState::Step2Mined => {
+                    let h = match chain.transaction_status(row.step2_txid).await {
+                        Ok(TxStatus::Mined(h)) => u32::from(h),
+                        _ => 0,
+                    };
+                    let txid = display_hash(&row.step2_txid);
+                    return tx::emit_mined(tx_ch, 2, txid, h).await;
+                }
+                TexState::Expired
+                | TexState::Failed
+                | TexState::Step2Failed
+                | TexState::Aborted => {
+                    let mut e = GygesError::new(
+                        if row.state == TexState::Failed {
+                            ErrorReason::NodeRejected
+                        } else {
+                            ErrorReason::Internal
+                        },
+                        format!(
+                            "the ZIP 320 transfer is `{}`: {}",
+                            row.state.as_str(),
+                            row.last_error.clone().unwrap_or_default()
+                        ),
+                    )
+                    .with_key(&key_id);
+                    if row.state == TexState::Failed {
+                        e.node_error = row.last_error.unwrap_or_default();
+                    }
+                    return Err(e.into_status());
+                }
+                _ => {}
+            }
+            state.tex.wake();
+            tx::idle_or_closed(state, tx_ch).await?;
+        }
+    }
+    Ok(())
 }
 
-pub(crate) fn to_proto(key_id: &str, row: &TexRow) -> TexQueueEntry {
-    TexQueueEntry {
-        step1_txid: display_hash(&row.step1_txid),
-        step2_txid: display_hash(&row.step2_txid),
-        state: proto_state(row.state) as i32,
-        created_at: row.created_at,
-        last_attempt_at: row.last_attempt_at.unwrap_or(0),
-        attempts: row.attempts,
-        last_error: row.last_error.clone().unwrap_or_default(),
-        recipient: row.recipient.clone(),
-        amount: i64::try_from(row.amount).unwrap_or(i64::MAX),
-        expiry_height: row.expiry_height,
-        key_id: key_id.to_string(),
-    }
-}
+// ---------------------------------------------------------------------------
+// Listing & RPCs
+// ---------------------------------------------------------------------------
 
 /// Every transfer of `key_id` (all keys when empty), for `tx sessions`.
 pub(crate) async fn list(
@@ -382,29 +538,22 @@ pub(crate) async fn list(
         if !key_id.is_empty() && key.key_id() != key_id {
             continue;
         }
-        let rows = with_wallet(&key, move |w| {
-            core_tex::list(w, include_finished).map_err(TxError::from)
-        })
-        .await;
+        let rows = with_reader(&key, move |w| core_tex::list(w, include_finished)).await;
         match rows {
-            Ok(rows) => out.extend(rows.iter().map(|r| to_proto(key.key_id(), r))),
+            Ok(rows) => out.extend(rows.iter().map(|r| proto_tex_row(key.key_id(), r))),
             Err(e) => tracing::warn!(key_id = key.key_id(), error = %e, "cannot list tex rows"),
         }
     }
     out
 }
 
-// ---------------------------------------------------------------------------
-// The RPCs
-// ---------------------------------------------------------------------------
-
-fn parse_txid(s: &str) -> Result<[u8; 32], Status> {
+fn parse_step1_txid(s: &str) -> Result<[u8; 32], Status> {
     parse_display_hash(s)
         .map_err(|_| invalid("step1_txid must be the 64-hex txid `tx send` printed"))
 }
 
 async fn load_row(key: &Arc<KeyEntry>, id: [u8; 32]) -> Result<TexRow, Status> {
-    wallet_rpc(key, move |w| Ok(core_tex::get(w, id)?))
+    read_rpc(key, move |w| core_tex::get(w, id))
         .await?
         .ok_or_else(|| {
             GygesError::new(
@@ -416,47 +565,38 @@ async fn load_row(key: &Arc<KeyEntry>, id: [u8; 32]) -> Result<TexRow, Status> {
         })
 }
 
-/// `AbortTexTransfer` (docs/interface.md API §4.3): allowed while the row is still
-/// `built`, i.e. before either transaction reached the node.
+/// `AbortTexTransfer` (docs/interface.md API §4.3).
 pub(crate) async fn abort_tex_transfer(
     state: Arc<DaemonState>,
     req: AbortTexTransferRequest,
 ) -> Result<TexQueueEntry, Status> {
     let key = state.resolve_key(&req.key_id)?;
     let key_id = key.key_id().to_string();
-    let id = parse_txid(&req.step1_txid)?;
-    let row = load_row(&key, id).await?;
-    if row.state != TexState::Built {
-        return Err(GygesError::new(
-            ErrorReason::InvalidArgument,
-            format!(
+    let id = parse_step1_txid(&req.step1_txid)?;
+    let row = wallet_rpc(&key, move |w| {
+        let Some(row) = core_tex::get(w, id).map_err(|e| TxError::Internal(e.to_string()))? else {
+            return Err(TxError::InvalidArgument(
+                "no ZIP 320 transfer of this key has that step-1 txid".into(),
+            ));
+        };
+        if row.state != TexState::Built {
+            return Err(TxError::InvalidArgument(format!(
                 "only a transfer still `built` can be aborted; this one is `{}`",
                 row.state.as_str()
-            ),
-        )
-        .with_key(&key_id)
-        .into_status());
-    }
-    wallet_rpc(&key, move |w| {
+            )));
+        }
         core_tex::set_state(w, id, TexState::Aborted, Some("aborted by the client"))
-            .map_err(TxError::from)
+            .map_err(|e| TxError::Internal(e.to_string()))?;
+        core_tex::get(w, id)
+            .map_err(|e| TxError::Internal(e.to_string()))?
+            .ok_or_else(|| TxError::Internal("ZIP 320 row vanished after update".into()))
     })
     .await?;
     tracing::info!(target: AUDIT_TARGET, key_id, event = "tex_aborted");
-    let row = load_row(&key, id).await?;
-    Ok(to_proto(&key_id, &row))
+    Ok(proto_tex_row(&key_id, &row))
 }
 
-/// `ResumeTexTransfer` (docs/interface.md API §6.5): on a `step2_failed` row, build a new
-/// step 2 with the key (from the request's token, a daemon unlock, or a
-/// signing session the client satisfies; the RPC is unary, so with a
-/// session it answers `SIGNATURE_REQUIRED` and the rebuild finishes in the
-/// background). On any other live row it is a nudge: the queue re-checks
-/// the node now.
-///
-/// The row is read before the spending checks, so that a finished or
-/// in-flight transfer gets its answer whatever the key's sync state; only a
-/// rebuild needs a synced, spendable key.
+/// `ResumeTexTransfer` (docs/interface.md API §6.5).
 pub(crate) async fn resume_tex_transfer(
     state: Arc<DaemonState>,
     conn: Option<ConnInfo>,
@@ -464,7 +604,7 @@ pub(crate) async fn resume_tex_transfer(
 ) -> Result<TexQueueEntry, Status> {
     let key = state.resolve_key(&req.key_id)?;
     let key_id = key.key_id().to_string();
-    let id = parse_txid(&req.step1_txid)?;
+    let id = parse_step1_txid(&req.step1_txid)?;
     let row = load_row(&key, id).await?;
     match row.state {
         TexState::Step2Failed => {}
@@ -481,12 +621,11 @@ pub(crate) async fn resume_tex_transfer(
         }
         _ => {
             state.tex.wake();
-            return Ok(to_proto(&key_id, &row));
+            return Ok(proto_tex_row(&key_id, &row));
         }
     }
-    if state.tex.rebuilding().contains(&id) {
-        // A session for this row is already pending or being applied.
-        return Ok(to_proto(&key_id, &row));
+    if state.tex.is_rebuilding(&id) {
+        return Ok(proto_tex_row(&key_id, &row));
     }
 
     let prepared = tx::prepare(
@@ -500,40 +639,42 @@ pub(crate) async fn resume_tex_transfer(
     let summary = v1::Proposal::decode(row.proposal.as_slice()).unwrap_or_default();
     match tx::key_from_unlock(&state, &prepared)? {
         Some(usk) => {
-            state.tex.rebuilding().insert(id);
-            let outcome = rebuild(&state, &key, &row, usk).await;
-            state.tex.rebuilding().remove(&id);
-            outcome?;
+            let Some(_claim) = state.tex.claim_rebuild(id) else {
+                return Ok(proto_tex_row(&key_id, &row));
+            };
+            rebuild(&state, &key, &row, usk).await?;
             let row = load_row(&key, id).await?;
-            Ok(to_proto(&key_id, &row))
+            Ok(proto_tex_row(&key_id, &row))
         }
         None => {
+            let Some(claim) = state.tex.claim_rebuild(id) else {
+                return Ok(proto_tex_row(&key_id, &row));
+            };
             let ttl = state.config.vault.signing_session_ttl;
             let (session_id, _expires_at, rx) = state.sessions.create(&key_id, 2, ttl, summary);
             tracing::info!(target: AUDIT_TARGET, key_id, event = "session_created");
-            state.tex.rebuilding().insert(id);
             let st = state.clone();
             let sid = session_id.clone();
             tokio::spawn(async move {
-                match tokio::time::timeout(ttl, rx).await {
-                    Ok(Ok(usk)) => {
-                        tracing::info!(target: AUDIT_TARGET, key_id = key.key_id(), event = "sign", via = "session");
-                        if let Err(status) = rebuild(&st, &key, &row, usk).await {
-                            st.sessions.fail(&sid, status.message());
-                        }
-                    }
-                    Ok(Err(_)) => {
-                        // Aborted: the hub already holds the status.
-                    }
-                    Err(_elapsed) => {
+                let _claim = claim;
+                let guard = SessionGuard::new(&st, &sid);
+                let wait = tokio::select! {
+                    w = st.sessions.await_key(&sid, rx, ttl, guard) => w,
+                    () = st.stopped() => {
                         st.sessions.finish(
                             &sid,
-                            SessionStatus::Expired,
-                            "no passphrase arrived in time",
+                            SessionStatus::Failed,
+                            "daemon stopped before a passphrase arrived",
                         );
+                        return;
+                    }
+                };
+                if let SessionWait::Key(usk) = wait {
+                    tracing::info!(target: AUDIT_TARGET, key_id = key.key_id(), event = "sign", via = "session");
+                    if let Err(status) = rebuild(&st, &key, &row, *usk).await {
+                        st.sessions.fail(&sid, status.message());
                     }
                 }
-                st.tex.rebuilding().remove(&id);
             });
             Err(GygesError::new(
                 ErrorReason::SignatureRequired,
@@ -546,7 +687,6 @@ pub(crate) async fn resume_tex_transfer(
     }
 }
 
-/// Build and store the fresh step 2, then put the row back on the queue.
 async fn rebuild(
     state: &Arc<DaemonState>,
     key: &Arc<KeyEntry>,
@@ -557,15 +697,7 @@ async fn rebuild(
     let params = state.registry.params();
     let provers = state.provers.clone();
     let min_confirmations = state.config.policy.min_confirmations;
-    // The evidence that the ephemeral output is free again: the node has
-    // no step 2, and the chain is past the height where one could still be
-    // mined (both steps share the expiry; nobody else holds the ephemeral
-    // key).
-    let chain = state.chain.clone().ok_or_else(|| {
-        GygesError::new(ErrorReason::Airgapped, "an air-gapped daemon cannot resume")
-            .with_key(&key_id)
-            .into_status()
-    })?;
+    let chain = state.chain_for(&key_id, false)?;
     let tip = chain.status().bounds.map(|b| b.tip_height).ok_or_else(|| {
         GygesError::new(ErrorReason::NodeUnreachable, "the node's tip is not known")
             .with_key(&key_id)
@@ -593,15 +725,17 @@ async fn rebuild(
             &params,
             usk,
             &provers,
-            r.step1_txid,
-            &r.ephemeral_addr,
-            &r.recipient,
-            r.amount,
-            min_confirmations,
-            tip,
+            &core_tx::TexStep2Params {
+                step1_txid: r.step1_txid,
+                ephemeral_addr: &r.ephemeral_addr,
+                recipient: &r.recipient,
+                amount: r.amount,
+                min_confirmations,
+                verified_unspent_at: tip,
+            },
         )?;
         core_tex::replace_step2(w, r.step1_txid, *txid.as_ref(), &raw, expiry)
-            .map_err(TxError::from)
+            .map_err(|e| TxError::Internal(e.to_string()))
     })
     .await;
     match built {
@@ -616,7 +750,6 @@ async fn rebuild(
             let id = row.step1_txid;
             let _ = with_wallet(key, move |w| {
                 core_tex::set_state(w, id, TexState::Step2Failed, Some(&detail))
-                    .map_err(TxError::from)
             })
             .await;
             Err(tx_error(e, &key_id).into_status())
@@ -635,12 +768,5 @@ mod tests {
             "transaction already in block chain (code -27)"
         ));
         assert!(!already_known("bad-txns-inputs-missingorspent (code -25)"));
-    }
-
-    #[test]
-    fn states_map_one_to_one() {
-        for s in TexState::ALL {
-            assert_ne!(proto_state(s), v1::TexState::Unspecified);
-        }
     }
 }

@@ -7,24 +7,27 @@
 
 use std::sync::Arc;
 
-use gyges_chain::{ChainError, TxStatus, display_hash, parse_display_hash};
+use gyges_chain::{ChainError, TxStatus, display_hash};
 use gyges_core::addresses::{self, AddressKind, Inspected};
+use gyges_core::balance;
 use gyges_core::db::tex::{self as core_tex, TexRow};
 use gyges_core::history::{self, NoteRow, TxRow};
 use gyges_core::{KeyEntry, Network, Pool, SigningMode};
 use gyges_proto::v1::{
-    self, AddressInfo, ErrorReason, GetCurrentAddressRequest, GetTransactionStatusRequest,
-    GetTransactionStatusResponse, GygesError, InspectAddressRequest, InspectAddressResponse,
-    ListNotesRequest, ListNotesResponse, ListTransactionsRequest, ListTransactionsResponse,
-    NewAddressRequest, SpentFilter, StatusSource, TransactionOutput, TransactionStatus,
-    TransactionSummary,
+    self, AddressInfo, ErrorReason, GetBalanceRequest, GetBalanceResponse,
+    GetCurrentAddressRequest, GetTransactionStatusRequest, GetTransactionStatusResponse,
+    GygesError, InspectAddressRequest, InspectAddressResponse, ListNotesRequest, ListNotesResponse,
+    ListTransactionsRequest, ListTransactionsResponse, NewAddressRequest, SpentFilter,
+    StatusSource, TransactionOutput, TransactionStatus, TransactionSummary,
 };
 use tonic::Status;
 use zcash_protocol::consensus::{NetworkType, Parameters as _};
 
-use crate::keys::{proto_pool, wire_pool};
-use crate::service::{DaemonState, invalid, proto_network};
-use crate::tex;
+use crate::convert::{
+    parse_pool_list, parse_txid, proto_network, proto_pool, proto_tex_row, wire_pool, zats_i64,
+};
+use crate::errors::ForKey as _;
+use crate::service::{DaemonState, invalid};
 use crate::{read_rpc, wallet_rpc};
 
 /// `ListTransactions.limit = 0` (docs/interface.md API).
@@ -70,6 +73,37 @@ fn proto_address(a: addresses::AddressInfo) -> AddressInfo {
 // Addresses
 // ---------------------------------------------------------------------------
 
+/// `GetBalance` (docs/interface.md API): per pool at `min_confirmations`.
+pub(crate) async fn get_balance(
+    state: Arc<DaemonState>,
+    req: GetBalanceRequest,
+) -> Result<GetBalanceResponse, Status> {
+    let key = state.wallet_key(
+        &req.key_id,
+        "a signer-only profile has no wallet and no balance",
+    )?;
+    let min_confirmations = state.min_confirmations(req.min_confirmations);
+    let not_spendable_reason = crate::tx::not_synced(&state, key.key_id()).unwrap_or_default();
+    let b = read_rpc(&key, move |w| balance::balance(w, min_confirmations)).await?;
+    Ok(GetBalanceResponse {
+        not_spendable_reason,
+        pools: b
+            .pools
+            .iter()
+            .map(|p| v1::PoolBalance {
+                pool: proto_pool(p.pool) as i32,
+                spendable: zats_i64(p.spendable),
+                pending: zats_i64(p.pending),
+                pending_spend: 0,
+            })
+            .collect(),
+        total_spendable: zats_i64(b.total_spendable),
+        total_pending: zats_i64(b.total_pending),
+        min_confirmations: b.min_confirmations,
+        as_of_height: b.as_of_height,
+    })
+}
+
 /// `GetCurrentAddress`: the address most recently handed out, or the
 /// default shielded address on a fresh key (stored, so it stays current).
 pub(crate) async fn get_current_address(
@@ -77,7 +111,7 @@ pub(crate) async fn get_current_address(
     req: GetCurrentAddressRequest,
 ) -> Result<AddressInfo, Status> {
     let key = wallet_key(&state, &req.key_id)?;
-    let pool = crate::keys::wire_pool(req.pool)?;
+    let pool = wire_pool(req.pool)?;
     wallet_rpc(&key, move |w| addresses::current_for_pool(w, pool))
         .await
         .map(proto_address)
@@ -102,17 +136,9 @@ pub(crate) async fn new_address(
 ) -> Result<AddressInfo, Status> {
     let key = wallet_key(&state, &req.key_id)?;
     let profile = key.profile();
-    let mut pools = Vec::new();
-    for p in &req.receivers {
-        let Some(pool) = wire_pool(*p)? else {
-            return Err(invalid("POOL_UNSPECIFIED is not a receiver"));
-        };
-        if !pools.contains(&pool) {
-            pools.push(pool);
-        }
-    }
+    let mut pools = parse_pool_list(&req.receivers, "POOL_UNSPECIFIED is not a receiver")?;
     if pools.is_empty() {
-        pools = default_receivers(profile.signing_mode);
+        pools = default_receivers(profile.signing_mode());
     }
     for p in &pools {
         if !profile.receive_pools.contains(p) {
@@ -234,7 +260,7 @@ pub(crate) async fn list_notes(
 // ---------------------------------------------------------------------------
 
 /// The ZIP 320 row a transaction belongs to, as either step.
-fn tex_row_of<'a>(rows: &'a [TexRow], txid: &[u8; 32]) -> Option<&'a TexRow> {
+pub(crate) fn tex_row_of<'a>(rows: &'a [TexRow], txid: &[u8; 32]) -> Option<&'a TexRow> {
     rows.iter()
         .find(|r| &r.step1_txid == txid || &r.step2_txid == txid)
 }
@@ -262,7 +288,7 @@ fn proto_summary(key_id: &str, row: &TxRow, tex_rows: &[TexRow]) -> TransactionS
         height: row.mined_height.unwrap_or(0),
         timestamp: row.timestamp,
         net_value: row.net_value,
-        fee: row.fee.map_or(0, |f| i64::try_from(f).unwrap_or(i64::MAX)),
+        fee: row.fee.map_or(0, zats_i64),
         expiry_height: row.expiry_height.unwrap_or(0),
         outputs: row
             .outputs
@@ -270,22 +296,18 @@ fn proto_summary(key_id: &str, row: &TxRow, tex_rows: &[TexRow]) -> TransactionS
             .map(|o| TransactionOutput {
                 pool: proto_pool(o.pool) as i32,
                 address: o.address.clone().unwrap_or_default(),
-                value: i64::try_from(o.value).unwrap_or(i64::MAX),
+                value: zats_i64(o.value),
                 is_change: o.is_change,
                 is_ephemeral: o.is_ephemeral
                     || tex.is_some_and(|t| o.address.as_deref() == Some(&t.ephemeral_addr)),
                 memo: o.memo.clone(),
             })
             .collect(),
-        tex: tex.map(|t| tex::to_proto(key_id, t)),
+        tex: tex.map(|t| proto_tex_row(key_id, t)),
         // Sessions hold no transaction until they are signed, so nothing
         // in the wallet is ever awaiting a signature.
         session_id: String::new(),
     }
-}
-
-fn parse_txid(s: &str, field: &str) -> Result<[u8; 32], Status> {
-    parse_display_hash(s).map_err(|_| invalid(format!("{field} must be a 64-hex txid")))
 }
 
 /// `ListTransactions`: newest first, `limit` (0 = 50) per page, paged by
@@ -304,10 +326,11 @@ pub(crate) async fn list_transactions(
     } else {
         Some(parse_txid(&req.before_txid, "before_txid")?)
     };
+    let key_id = key.key_id().to_string();
     let (rows, tex_rows) = read_rpc(&key, move |w| {
-        let rows = history::transactions(w, limit, before)?;
-        let tex_rows = core_tex::list(w, true)?;
-        Ok((rows, tex_rows))
+        let rows = history::transactions(w, limit, before).for_key(&key_id)?;
+        let tex_rows = core_tex::list(w, true).for_key(&key_id)?;
+        Ok::<_, Status>((rows, tex_rows))
     })
     .await?;
     Ok(ListTransactionsResponse {
@@ -335,14 +358,13 @@ pub(crate) async fn get_transaction_status(
     }
     let txid = parse_txid(&req.txid, "txid")?;
     let key = wallet_key(&state, &req.key_id)?;
-    let chain = state.chain.clone().ok_or_else(|| {
-        GygesError::new(ErrorReason::Airgapped, "air-gapped: no node interface").into_status()
-    })?;
+    let chain = state.chain_for("", false)?;
     let key_id = key.key_id().to_string();
+    let kid = key_id.clone();
     let (row, tex_row) = read_rpc(&key, move |w| {
-        let row = history::transaction(w, txid)?;
-        let tex_rows = core_tex::list(w, true)?;
-        Ok((row, tex_row_of(&tex_rows, &txid).cloned()))
+        let row = history::transaction(w, txid).for_key(&kid)?;
+        let tex_rows = core_tex::list(w, true).for_key(&kid)?;
+        Ok::<_, Status>((row, tex_row_of(&tex_rows, &txid).cloned()))
     })
     .await?;
 

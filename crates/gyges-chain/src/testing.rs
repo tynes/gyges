@@ -310,6 +310,58 @@ pub fn height_push(height: u32) -> Vec<u8> {
     }
 }
 
+/// Cancel-safe async hold gate shared by [`FakeNode`] and [`FakeLightwalletd`].
+/// Dropping a waiting request decrements the held counter via an RAII guard.
+pub(crate) struct HoldGate {
+    held: Arc<std::sync::atomic::AtomicU32>,
+    tx: tokio::sync::watch::Sender<u64>,
+}
+
+impl Default for HoldGate {
+    fn default() -> Self {
+        Self {
+            held: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            tx: tokio::sync::watch::Sender::new(0),
+        }
+    }
+}
+
+pub(crate) struct HoldTicket {
+    held: Arc<std::sync::atomic::AtomicU32>,
+    rx: tokio::sync::watch::Receiver<u64>,
+}
+
+impl HoldTicket {
+    pub(crate) async fn wait(mut self) {
+        let _ = self.rx.changed().await;
+    }
+}
+
+impl Drop for HoldTicket {
+    fn drop(&mut self) {
+        self.held.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl HoldGate {
+    /// Subscribe under the caller's state lock so no `release` can be missed.
+    pub(crate) fn enter(&self) -> HoldTicket {
+        self.held.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        HoldTicket {
+            held: self.held.clone(),
+            rx: self.tx.subscribe(),
+        }
+    }
+
+    pub(crate) fn release(&self) {
+        self.tx.send_modify(|g| *g += 1);
+    }
+
+    pub(crate) fn held(&self) -> u32 {
+        self.held.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 struct State {
     chain_name: &'static str,
     params: DynParams,
@@ -319,13 +371,9 @@ struct State {
     /// been served, prune below `height` (a node pruning under a scan).
     prune_after_raw: Option<(u32, u32)>,
     /// `n`: after `n` more raw blocks have been served, every further
-    /// `getblock` waits until [`FakeNode::release`] (a node that stalls in
-    /// the middle of a scan). `Some(0)` means the gate is closed.
+    /// `getblock` waits until [`FakeNode::release`]. `Some(0)` means closed.
     hold_after_raw: Option<u32>,
-    /// `getblock` requests waiting at the closed gate.
-    held: u32,
-    /// Bumped by [`FakeNode::release`] to wake the waiting requests.
-    gate: tokio::sync::watch::Sender<u64>,
+    gate: HoldGate,
     cookie: Option<String>,
     /// Overrides the computed sizes in `getblock(h, 1).trees` when set.
     tree_sizes: Option<TreeSizes>,
@@ -506,6 +554,12 @@ impl Drop for FakeNode {
     }
 }
 
+pub(crate) type FakeNodeSnapshot = (
+    Vec<CompactBlock>,
+    Vec<TreeState>,
+    BTreeMap<[u8; 32], (Vec<u8>, u32)>,
+);
+
 impl FakeNode {
     /// Start listening on a loopback port with a genesis block (height 0).
     pub async fn start<P: Parameters + Clone + Send + Sync + 'static>(params: P) -> Self {
@@ -522,8 +576,7 @@ impl FakeNode {
             prune_height: None,
             prune_after_raw: None,
             hold_after_raw: None,
-            held: 0,
-            gate: tokio::sync::watch::Sender::new(0),
+            gate: HoldGate::default(),
             cookie: None,
             tree_sizes: None,
             calls: Vec::new(),
@@ -611,12 +664,12 @@ impl FakeNode {
     pub fn release(&self) {
         let mut st = self.lock();
         st.hold_after_raw = None;
-        st.gate.send_modify(|g| *g += 1);
+        st.gate.release();
     }
 
     /// How many `getblock` requests are waiting at the closed gate.
     pub fn held_requests(&self) -> u32 {
-        self.lock().held
+        self.lock().gate.held()
     }
 
     /// `pruneheight`: bodies below it answer `-8 Block not found`.
@@ -678,25 +731,73 @@ impl FakeNode {
         }
     }
 
+    /// Single-lock, linear-time snapshot of the fake node's chain for
+    /// [`FakeLightwalletd::resync`]: compact blocks, per-height tree states,
+    /// and mined raw transactions computed in one incremental pass.
+    pub(crate) fn snapshot(&self) -> FakeNodeSnapshot {
+        let st = self.lock();
+        let mut sapling: CommitmentTree<sapling::Node, 32> = CommitmentTree::empty();
+        let mut orchard: CommitmentTree<MerkleHashOrchard, 32> = CommitmentTree::empty();
+        let mut ironwood: CommitmentTree<MerkleHashOrchard, 32> = CommitmentTree::empty();
+        let orchard_node = |cmx: &[u8; 32]| {
+            MerkleHashOrchard::from_bytes(cmx)
+                .into_option()
+                .expect("cmx is a valid node")
+        };
+        let mut sizes = TreeSizes::default();
+        let mut compact_blocks = Vec::with_capacity(st.blocks.len());
+        let mut tree_states = Vec::with_capacity(st.blocks.len());
+        let mut transactions = BTreeMap::new();
+
+        for (&h, b) in &st.blocks {
+            for cmu in &b.sapling_cmus {
+                let node = sapling::Node::from_bytes(*cmu).expect("cmu is a valid node");
+                sapling.append(node).expect("sapling tree not full");
+            }
+            for cmx in &b.orchard_cmxs {
+                orchard
+                    .append(orchard_node(cmx))
+                    .expect("orchard tree not full");
+            }
+            for cmx in &b.ironwood_cmxs {
+                ironwood
+                    .append(orchard_node(cmx))
+                    .expect("ironwood tree not full");
+            }
+            sizes.sapling += b.sapling_cmus.len() as u32;
+            sizes.orchard += b.orchard_cmxs.len() as u32;
+            sizes.ironwood += b.ironwood_cmxs.len() as u32;
+            let block_sizes = st.tree_sizes.unwrap_or(sizes);
+            compact_blocks.push(
+                compact::from_raw(
+                    &st.params,
+                    BlockHeight::from_u32(h),
+                    &b.raw,
+                    Some(block_sizes),
+                )
+                .expect("the fake's own blocks parse"),
+            );
+            tree_states.push(TreeState {
+                network: st.chain_name.to_string(),
+                height: u64::from(h),
+                hash: display_hash(&b.hash),
+                time: b.time,
+                sapling_tree: encode_tree(&sapling),
+                orchard_tree: encode_tree(&orchard),
+                ironwood_tree: encode_tree(&ironwood),
+            });
+            for (txid, raw) in b.txids.iter().zip(b.tx_raw.iter()) {
+                transactions.insert(*txid, (raw.clone(), h));
+            }
+        }
+        (compact_blocks, tree_states, transactions)
+    }
+
     /// Every block in compact form, genesis to tip, as
     /// [`crate::ZakuraRpcBackend`] would build them (transparent fields
     /// included).
     pub fn compact_chain(&self) -> Vec<CompactBlock> {
-        let st = self.lock();
-        st.blocks
-            .iter()
-            .map(|(h, b)| {
-                // Zeros, not `None`, for empty trees: what the node backend
-                // builds and what lightwalletd and zaino send.
-                compact::from_raw(
-                    &st.params,
-                    BlockHeight::from_u32(*h),
-                    &b.raw,
-                    Some(st.tree_sizes_at(*h).unwrap_or_default()),
-                )
-                .expect("the fake's own blocks parse")
-            })
-            .collect()
+        self.snapshot().0
     }
 
     /// Txids (internal byte order) waiting to be mined, in arrival order.
@@ -745,18 +846,12 @@ async fn handle(
         .unwrap_or_default();
 
     if method == "getblock" {
-        // The gate of `hold_after_raw_blocks`. Subscribing under the lock
-        // that `release` takes means no wake-up is missed.
         let waiter = {
-            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-            (st.hold_after_raw == Some(0)).then(|| {
-                st.held += 1;
-                st.gate.subscribe()
-            })
+            let st = state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.hold_after_raw == Some(0)).then(|| st.gate.enter())
         };
-        if let Some(mut rx) = waiter {
-            let _ = rx.changed().await;
-            state.lock().unwrap_or_else(|e| e.into_inner()).held -= 1;
+        if let Some(ticket) = waiter {
+            ticket.wait().await;
         }
     }
 
@@ -815,11 +910,11 @@ fn height_param(v: Option<&Value>) -> Result<u32, (i64, String)> {
 /// parameters activate, keyed by branch id, pending ones included.
 fn upgrades(st: &State, tip: u32) -> Value {
     let mut map = serde_json::Map::new();
-    for nu in crate::rpc::UPGRADES {
+    for nu in crate::upgrades::UPGRADES {
         if let Some(h) = st.params.activation_height(nu) {
             let h = u32::from(h);
             map.insert(
-                crate::rpc::branch_key(nu),
+                crate::upgrades::branch_key(nu),
                 json!({
                     "name": format!("{nu:?}"),
                     "activationheight": h,
@@ -975,14 +1070,7 @@ fn dispatch(st: &mut State, method: &str, params: &[Value]) -> RpcResult {
                 .first()
                 .and_then(Value::as_str)
                 .ok_or((-32602, "missing pool".to_string()))?;
-            let pool = [
-                ShieldedPool::Sapling,
-                ShieldedPool::Orchard,
-                ShieldedPool::Ironwood,
-            ]
-            .into_iter()
-            .find(|p| pool_name(*p) == pool)
-            .ok_or((
+            let pool = crate::pool_from_name(pool).ok_or((
                 -1,
                 "invalid pool name, must be one of: [\"sapling\", \"orchard\", \"ironwood\"]"
                     .to_string(),

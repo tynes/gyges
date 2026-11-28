@@ -4,15 +4,11 @@
 //! the Verifier can run against it days later and after restarts
 //! (docs/architecture.md Components §3.5). Passphrase sessions of `tx send` stay in memory
 //! (`gygesd::sessions::SessionHub`).
-//!
-//! A Keystone session carries its device-side
-//! half ([`KeystoneRow`]) in the same row: the proven PCZT the device's
-//! answer is applied to, the request it was shown, and how to broadcast it,
-//! so it can be completed after a restart.
 
 use rusqlite::named_params;
 
 use super::{Db, DbError, with_db};
+use crate::keystone::{DeviceRequestKind, KeystoneProtocol};
 use crate::registry::Wallet;
 
 /// Where a session stands.
@@ -49,7 +45,7 @@ impl SessionState {
     }
 }
 
-/// The transport a persisted session's signature travels by.
+/// The SQL `protocol` column value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Protocol {
     KeystoneBatch,
@@ -82,12 +78,45 @@ impl Protocol {
     }
 }
 
+impl From<KeystoneProtocol> for Protocol {
+    fn from(p: KeystoneProtocol) -> Self {
+        match p {
+            KeystoneProtocol::Batch => Protocol::KeystoneBatch,
+            KeystoneProtocol::Pczt => Protocol::KeystonePczt,
+        }
+    }
+}
+
+/// Protocol-specific payload for a persisted session, making invalid
+/// protocol/column combinations unrepresentable at compile time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionKind {
+    File,
+    Keystone(KeystoneRow),
+}
+
+impl SessionKind {
+    pub fn protocol(&self) -> Protocol {
+        match self {
+            SessionKind::File => Protocol::File,
+            SessionKind::Keystone(k) => k.kind.protocol().into(),
+        }
+    }
+
+    pub fn keystone(&self) -> Option<&KeystoneRow> {
+        match self {
+            SessionKind::File => None,
+            SessionKind::Keystone(k) => Some(k),
+        }
+    }
+}
+
 /// One session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionRow {
     /// 32 hex characters, the PCZT's `gyges.session_id`.
     pub session_id: String,
-    pub protocol: Protocol,
+    pub kind: SessionKind,
     pub state: SessionState,
     pub created_at: i64,
     pub expires_at: i64,
@@ -99,42 +128,62 @@ pub struct SessionRow {
     /// Set once broadcast, internal byte order.
     pub txid: Option<[u8; 32]>,
     pub last_error: Option<String>,
-    /// The device-side half; present exactly for Keystone protocols.
-    pub keystone: Option<KeystoneRow>,
+}
+
+impl SessionRow {
+    pub fn protocol(&self) -> Protocol {
+        self.kind.protocol()
+    }
 }
 
 /// The device-side half of a Keystone session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeystoneRow {
+    /// Batch (with its required `request_id`) or Single-PCZT.
+    pub kind: DeviceRequestKind,
     /// The proven, unsigned PCZT the device's answer is applied to (the
     /// authoritative copy; the device only ever saw a redacted one).
     pub pczt: Vec<u8>,
     /// The CBOR body shown to the device (`zcash-sign-batch` or
     /// `zcash-pczt`), kept so `pczt qr-export --session` can show it again.
     pub payload: Vec<u8>,
-    /// The batch protocol's request id, echoed by the device.
-    pub request_id: Option<Vec<u8>>,
     /// Broadcast through the fallback endpoint's Tor client.
     pub via_tor: bool,
     /// The transaction's `nExpiryHeight`; past it, completing is refused.
     pub expiry_height: u32,
 }
 
+impl KeystoneRow {
+    pub fn protocol(&self) -> KeystoneProtocol {
+        self.kind.protocol()
+    }
+}
+
 fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
-    let pczt: Option<Vec<u8>> = r.get("pczt")?;
-    let keystone = match pczt {
-        None => None,
-        Some(pczt) => Some(KeystoneRow {
-            pczt,
+    let protocol: Protocol = r.get("protocol")?;
+    let kind = match protocol {
+        Protocol::File => SessionKind::File,
+        Protocol::KeystoneBatch => {
+            let request_id: Vec<u8> = r.get("request_id")?;
+            SessionKind::Keystone(KeystoneRow {
+                kind: DeviceRequestKind::Batch { request_id },
+                pczt: r.get("pczt")?,
+                payload: r.get("payload")?,
+                via_tor: r.get("via_tor")?,
+                expiry_height: r.get("expiry_height")?,
+            })
+        }
+        Protocol::KeystonePczt => SessionKind::Keystone(KeystoneRow {
+            kind: DeviceRequestKind::Pczt,
+            pczt: r.get("pczt")?,
             payload: r.get("payload")?,
-            request_id: r.get("request_id")?,
             via_tor: r.get("via_tor")?,
             expiry_height: r.get("expiry_height")?,
         }),
     };
     Ok(SessionRow {
         session_id: r.get("session_id")?,
-        protocol: r.get("protocol")?,
+        kind,
         state: r.get("status")?,
         created_at: r.get("created_at")?,
         expires_at: r.get("expires_at")?,
@@ -142,7 +191,6 @@ fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
         expected: r.get("expected")?,
         txid: r.get("txid")?,
         last_error: r.get("last_error")?,
-        keystone,
     })
 }
 
@@ -156,7 +204,11 @@ fn get_in(db: &Db<'_>, session_id: &str) -> rusqlite::Result<Option<SessionRow>>
 
 /// Insert a session, with its device-side half when it has one.
 pub fn insert(wallet: &mut Wallet, row: &SessionRow) -> Result<(), DbError> {
-    let ks = row.keystone.as_ref();
+    let ks = row.kind.keystone();
+    let request_id = ks.and_then(|k| match &k.kind {
+        DeviceRequestKind::Batch { request_id } => Some(request_id.as_slice()),
+        DeviceRequestKind::Pczt => None,
+    });
     with_db(wallet, |db| {
         db.execute(
             "INSERT INTO ext_gyges_signing_sessions (
@@ -167,7 +219,7 @@ pub fn insert(wallet: &mut Wallet, row: &SessionRow) -> Result<(), DbError> {
                      :expiry_height)",
             named_params! {
                 ":session_id": row.session_id,
-                ":protocol": row.protocol,
+                ":protocol": row.protocol(),
                 ":status": row.state,
                 ":created_at": row.created_at,
                 ":expires_at": row.expires_at,
@@ -177,7 +229,7 @@ pub fn insert(wallet: &mut Wallet, row: &SessionRow) -> Result<(), DbError> {
                 ":last_error": row.last_error,
                 ":pczt": ks.map(|k| &k.pczt),
                 ":payload": ks.map(|k| &k.payload),
-                ":request_id": ks.and_then(|k| k.request_id.as_ref()),
+                ":request_id": request_id,
                 ":via_tor": ks.map(|k| k.via_tor),
                 ":expiry_height": ks.map(|k| k.expiry_height),
             },
@@ -241,9 +293,7 @@ pub fn set_state(
 }
 
 /// Move a row from awaiting a signature to `to`, and only from there:
-/// `false` when it had already left that state. This is how a completion
-/// claims a session exactly once, and why an abort or an expiry can never
-/// overwrite a finished row.
+/// `false` when it had already left that state.
 pub fn leave_awaiting(
     wallet: &mut Wallet,
     session_id: &str,
@@ -285,7 +335,7 @@ mod tests {
     fn file_row(id: &str, created_at: i64) -> SessionRow {
         SessionRow {
             session_id: id.into(),
-            protocol: Protocol::File,
+            kind: SessionKind::File,
             state: SessionState::AwaitingSignature,
             created_at,
             expires_at: created_at + 600,
@@ -293,17 +343,15 @@ mod tests {
             expected: b"{}".to_vec(),
             txid: None,
             last_error: None,
-            keystone: None,
         }
     }
 
-    fn keystone_row(id: &str, created_at: i64) -> SessionRow {
+    fn keystone_row(id: &str, created_at: i64, kind: DeviceRequestKind) -> SessionRow {
         SessionRow {
-            protocol: Protocol::KeystoneBatch,
-            keystone: Some(KeystoneRow {
+            kind: SessionKind::Keystone(KeystoneRow {
+                kind,
                 pczt: vec![9; 8],
                 payload: vec![7; 4],
-                request_id: Some(vec![3; 16]),
                 via_tor: true,
                 expiry_height: 321,
             }),
@@ -315,10 +363,17 @@ mod tests {
     fn rows_round_trip_and_are_claimed_once() {
         let (_dir, mut w) = test_wallet();
         assert!(list(&mut w, true).unwrap().is_empty());
+        let batch = keystone_row(
+            "b",
+            2,
+            DeviceRequestKind::Batch {
+                request_id: vec![3; 16],
+            },
+        );
         insert(&mut w, &file_row("a", 1)).unwrap();
-        insert(&mut w, &keystone_row("b", 2)).unwrap();
+        insert(&mut w, &batch).unwrap();
         assert_eq!(get(&mut w, "a").unwrap().unwrap(), file_row("a", 1));
-        assert_eq!(get(&mut w, "b").unwrap().unwrap(), keystone_row("b", 2));
+        assert_eq!(get(&mut w, "b").unwrap().unwrap(), batch);
         assert!(get(&mut w, "zz").unwrap().is_none());
 
         note_error(&mut w, "b", "bad scan").unwrap();
@@ -329,14 +384,12 @@ mod tests {
 
         assert!(leave_awaiting(&mut w, "b", SessionState::Signed, None).unwrap());
         assert!(!leave_awaiting(&mut w, "b", SessionState::Aborted, None).unwrap());
-        // A finished row takes no more device errors.
         note_error(&mut w, "b", "late").unwrap();
         let b = get(&mut w, "b").unwrap().unwrap();
         assert_eq!(b.state, SessionState::Signed);
         assert!(b.last_error.is_none());
 
         set_state(&mut w, "b", SessionState::Broadcast, Some([5; 32]), None).unwrap();
-        // A later state change without a txid keeps the one recorded.
         set_state(&mut w, "b", SessionState::Broadcast, None, Some("x")).unwrap();
         assert_eq!(get(&mut w, "b").unwrap().unwrap().txid, Some([5; 32]));
         assert!(matches!(
@@ -355,8 +408,6 @@ mod tests {
         assert_eq!(all, vec!["b", "a"]);
     }
 
-    /// The CHECK lists take every variant, refuse anything else, and tie
-    /// the device-side half to the Keystone protocols.
     #[test]
     fn schema_matches_the_enums() {
         let (_dir, mut w) = test_wallet();
@@ -366,21 +417,20 @@ mod tests {
             insert(&mut w, &r).unwrap();
             assert_eq!(get(&mut w, &r.session_id).unwrap().unwrap().state, s);
         }
-        for p in Protocol::ALL {
-            let mut r = keystone_row(p.as_str(), 0);
-            r.protocol = p;
-            if !p.is_keystone() {
-                r.keystone = None;
-            }
+        for r in [
+            file_row("file", 0),
+            keystone_row(
+                "keystone-batch",
+                0,
+                DeviceRequestKind::Batch {
+                    request_id: vec![3; 16],
+                },
+            ),
+            keystone_row("keystone-pczt", 0, DeviceRequestKind::Pczt),
+        ] {
             insert(&mut w, &r).unwrap();
-            assert_eq!(get(&mut w, p.as_str()).unwrap().unwrap(), r);
+            assert_eq!(get(&mut w, &r.session_id).unwrap().unwrap(), r);
         }
-        let mut r = file_row("no-half", 0);
-        r.protocol = Protocol::KeystonePczt;
-        assert!(insert(&mut w, &r).is_err(), "Keystone row without a pczt");
-        let mut r = keystone_row("extra-half", 0);
-        r.protocol = Protocol::File;
-        assert!(insert(&mut w, &r).is_err(), "file row with a pczt");
         let bad = with_db(&mut w, |db| {
             db.execute(
                 "UPDATE ext_gyges_signing_sessions SET status = 'done' WHERE session_id = 's0'",

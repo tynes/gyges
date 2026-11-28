@@ -9,10 +9,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Row, Table, TableState, Wrap};
 
 use crate::amount::format_zec;
-use crate::balance::pool_name;
-use crate::history::{memo_text, status_name};
+use crate::display::{output_recipient_label, pool_name, tex_state_name, tx_status_name};
+use crate::history::memo_text;
 use crate::output::format_unix;
-use crate::tx::tex_state_name;
 
 use super::app::App;
 use super::ui::{bad, dim, group, ok, warn};
@@ -40,17 +39,12 @@ fn unavailable<T>(
     let Some(k) = app.selected_key() else {
         return Some(("No key selected.".into(), dim()));
     };
-    if app.airgapped() {
-        return Some((
-            "Air-gapped daemon: wallet reads are not served.".into(),
-            warn(),
-        ));
-    }
-    if k.signing_mode() == gyges_proto::v1::SigningMode::SignerOnly {
-        return Some((
-            "signer-only profile: there is no wallet database to read.".into(),
-            warn(),
-        ));
+    if let Some(reason) = app.wallet_unavailable_reason(
+        "No key selected.",
+        "Air-gapped daemon: wallet reads are not served.",
+        "signer-only profile: there is no wallet database to read.",
+    ) {
+        return Some((reason.into(), warn()));
     }
     match app.wallet_for(&k.key_id).map(field) {
         None => Some(("loading…".into(), dim())),
@@ -171,7 +165,7 @@ pub fn tx_row(t: &TransactionSummary) -> Row<'static> {
         } else {
             format_unix(t.timestamp)
         }),
-        Line::styled(status_name(t.status()), status_style(t.status())),
+        Line::styled(tx_status_name(t.status()), status_style(t.status())),
         Line::styled(value, value_style).right_aligned(),
         Line::raw(format_zec(t.fee)).right_aligned(),
         Line::raw(if t.height == 0 {
@@ -235,7 +229,7 @@ pub fn tx_detail(t: &TransactionSummary) -> Vec<Line<'static>> {
     ])];
     let mut facts = format!(
         "{} · fee {} ZEC",
-        status_name(t.status()),
+        tx_status_name(t.status()),
         format_zec(t.fee)
     );
     if t.expiry_height > 0 && t.status() != TransactionStatus::Mined {
@@ -246,13 +240,7 @@ pub fn tx_detail(t: &TransactionSummary) -> Vec<Line<'static>> {
         Span::raw(facts),
     ]));
     for o in t.outputs.iter().filter(|o| !o.is_change) {
-        let to = if o.is_ephemeral {
-            "ephemeral".to_string()
-        } else if o.address.is_empty() {
-            "(this wallet)".to_string()
-        } else {
-            o.address.clone()
-        };
+        let to = output_recipient_label(o.is_ephemeral, &o.address);
         let mut s = format!("{} {} ZEC → {to}", pool_name(o.pool()), format_zec(o.value));
         if let Some(m) = memo_text(&o.memo) {
             s.push_str(&format!("  memo {m}"));

@@ -26,16 +26,17 @@ use zcash_client_sqlite::wallet::init::{WalletMigrationError, WalletMigrator};
 use zcash_keys::keys::{UnifiedFullViewingKey, UnifiedSpendingKey};
 use zip32::fingerprint::SeedFingerprint;
 
+use crate::Pool;
 use crate::birthday::ResolvedBirthday;
 use crate::config::Config;
 use crate::network::{ConsensusParams, Network};
 use crate::paths::{Home, is_valid_key_id};
 use crate::perms::{self, PermissionError};
 use crate::profile::{
-    self, KeyProfile, PROFILE_FILE, ProfileError, SEED_FILE, SEED_FORMAT_AGE_SCRYPT_V1, WALLET_FILE,
+    self, KeyProfile, ModeConfig, PROFILE_FILE, ProfileError, SEED_FILE, SEED_FORMAT_AGE_SCRYPT_V1,
+    WALLET_FILE,
 };
 use crate::vault::{self, Entropy, VaultError};
-use crate::{Pool, SigningMode};
 
 /// Operating-system randomness, infallible.
 pub type Rng = rand::rand_core::UnwrapErr<rand::rngs::SysRng>;
@@ -112,6 +113,7 @@ pub struct KeyEntry {
     readers: Option<Readers>,
     scanned_tip: AtomicU32,
     highest_scanned: AtomicU32,
+    transparent_best_effort_below: AtomicU32,
     ufvk: OnceLock<Option<String>>,
 }
 
@@ -119,7 +121,7 @@ impl fmt::Debug for KeyEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("KeyEntry")
             .field("key_id", &self.profile.key_id)
-            .field("signing_mode", &self.profile.signing_mode)
+            .field("signing_mode", &self.profile.signing_mode())
             .field("dir", &self.dir)
             .field("wallet", &self.wallet.is_some())
             .finish()
@@ -135,14 +137,18 @@ impl KeyEntry {
     ) -> Self {
         let (scanned_tip, highest_scanned) = wallet.as_ref().map_or((0, 0), scan_position);
         let ufvk = OnceLock::new();
-        if let Some(u) = &profile.ufvk {
-            let _ = ufvk.set(Some(u.clone()));
+        if let Some(u) = profile.ufvk() {
+            let _ = ufvk.set(Some(u.to_string()));
         } else if let Some(w) = &wallet {
             let _ = ufvk.set(wallet_ufvk(w, &params));
         }
         let readers = wallet
             .as_ref()
             .map(|_| Readers::new(dir.join(WALLET_FILE), params));
+        let best_effort_below = std::fs::read(crate::paths::key_recovery_report_path(&dir))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<crate::recovery::Report>(&b).ok())
+            .map_or(0, |r| r.best_effort_below);
         Self {
             profile,
             dir,
@@ -151,6 +157,7 @@ impl KeyEntry {
             readers,
             scanned_tip: AtomicU32::new(scanned_tip),
             highest_scanned: AtomicU32::new(highest_scanned),
+            transparent_best_effort_below: AtomicU32::new(best_effort_below),
             ufvk,
         }
     }
@@ -202,6 +209,18 @@ impl KeyEntry {
         self.highest_scanned.load(Ordering::Acquire)
     }
 
+    /// Cached `best_effort_below` from `transparent_recovery.json` (0 when absent).
+    /// Read once on load and updated in memory when a recovery report is saved.
+    pub fn transparent_best_effort_below(&self) -> u32 {
+        self.transparent_best_effort_below.load(Ordering::Acquire)
+    }
+
+    /// Update the cached `transparent_best_effort_below` after saving a recovery report.
+    pub fn set_transparent_best_effort_below(&self, height: u32) {
+        self.transparent_best_effort_below
+            .store(height, Ordering::Release);
+    }
+
     /// Run `f` on a read-only handle of the wallet, `None` for `signer-only`
     /// profiles. Nothing `f` does can write: use [`Self::wallet`] for
     /// anything that might (a fresh key's first address, expiring rows).
@@ -226,7 +245,7 @@ impl KeyEntry {
     /// Derive the account's UFVK from decrypted entropy, for profiles whose
     /// viewing key is not on disk (`signer-only`).
     pub fn derive_ufvk(&self, entropy: &Entropy) -> Result<String, RegistryError> {
-        let usk = crate::tx::spending_key(&self.params, entropy, self.profile.account_index)
+        let usk = crate::vault::spending_key(&self.params, entropy, self.profile.account_index())
             .map_err(|e| RegistryError::Invalid(e.to_string()))?;
         Ok(usk.to_unified_full_viewing_key().encode(&self.params))
     }
@@ -279,25 +298,40 @@ impl Readers {
     }
 
     fn open(&self) -> Result<Wallet, rusqlite::Error> {
-        use rusqlite::OpenFlags;
-        let conn = rusqlite::Connection::open_with_flags(
-            &self.path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_URI,
-        )?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        // What `WalletDb::for_path` does to a connection it opens.
-        rusqlite::vtab::array::load_module(&conn)?;
-        Ok(WalletDb::from_connection(
-            conn,
-            self.params,
-            SystemClock,
-            rand::rand_core::UnwrapErr(rand::rngs::SysRng),
-        )
-        .with_transparent_ledger_mode(TransparentLedgerMode::Public)
-        .with_status_mode(TransactionStatusMode::Public))
+        open_wallet_db(&self.path, self.params, true)
     }
+}
+
+/// Open a `WalletDb` handle with Gyges' standard pragmas, RNG, and fail-closed
+/// upstream ledger/status modes. Shared by `KeyRegistry::open_wallet`,
+/// `Readers::open`, and `db::test_wallet`.
+pub(crate) fn open_wallet_db(
+    path: &Path,
+    params: ConsensusParams,
+    read_only: bool,
+) -> Result<Wallet, rusqlite::Error> {
+    use rusqlite::OpenFlags;
+    let flags = if read_only {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI
+    };
+    let conn = rusqlite::Connection::open_with_flags(path, flags)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    if !read_only {
+        conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))?;
+    }
+    rusqlite::vtab::array::load_module(&conn)?;
+    Ok(
+        WalletDb::from_connection(conn, params, SystemClock, Rng::default())
+            .with_transparent_ledger_mode(TransparentLedgerMode::Public)
+            .with_status_mode(TransactionStatusMode::Public),
+    )
 }
 
 /// `(scanned_tip, highest_scanned)` of a wallet, as [`KeyEntry`] reports them.
@@ -420,7 +454,7 @@ impl KeyRegistry {
                 )));
             }
             let key = reg.load_entry(&path, &name)?;
-            tracing::info!(key_id = %name, mode = %key.profile.signing_mode, "key loaded");
+            tracing::info!(key_id = %name, mode = %key.profile.signing_mode(), "key loaded");
             loaded.insert(name, Arc::new(key));
         }
         let default = reg.default_key();
@@ -440,8 +474,8 @@ impl KeyRegistry {
             key_id: key_id.to_string(),
             source,
         };
-        let mut profile = KeyProfile::load(&dir.join(PROFILE_FILE)).map_err(with_key)?;
-        profile.validate(self.network, key_id).map_err(with_key)?;
+        let mut profile = KeyProfile::load_validated(&dir.join(PROFILE_FILE), self.network, key_id)
+            .map_err(with_key)?;
         if profile.upgrade() {
             self.write_profile(dir, key_id, &profile)?;
             tracing::info!(key_id, "profile upgraded: sapling added to spend_pools");
@@ -485,11 +519,8 @@ impl KeyRegistry {
 
     /// Open (creating if absent) and migrate a wallet database.
     fn open_wallet(&self, key_id: &str, path: &Path) -> Result<Wallet, RegistryError> {
-        // WAL, so that the read-only handles of `KeyEntry::with_reader`
-        // read while a scan or a send writes. The mode is a property of
-        // the file, kept from now on; the `-wal` and `-shm` files SQLite
-        // creates beside it take the database file's mode, so the file is
-        // made private first.
+        // Make the file private before enabling WAL so SQLite's `-wal` and
+        // `-shm` sidecar files inherit mode 0600.
         let private = if path.exists() {
             perms::set_mode(path, 0o600)
         } else {
@@ -500,39 +531,8 @@ impl KeyRegistry {
             path: path.to_path_buf(),
             source,
         })?;
-        rusqlite::Connection::open(path)
-            .and_then(|c| {
-                c.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))
-            })
-            .map_err(|e| wallet_error(key_id, e))?;
-        let mut wallet = WalletDb::for_path(
-            path,
-            self.params,
-            SystemClock,
-            rand::rand_core::UnwrapErr(rand::rngs::SysRng),
-        )
-        .map_err(|e| wallet_error(key_id, e))?
-        // Per-handle, not persisted: transparent discovery in Case A reads the
-        // local node's raw blocks (docs/architecture.md Sync §2.1), which upstream classes as
-        // the "public" ledger source; Zakura's transparent APIs fail closed
-        // until a mode is chosen.
-        .with_transparent_ledger_mode(TransparentLedgerMode::Public)
-        // Per-handle too. Status lookups for the wallet's own transactions
-        // that scanning cannot observe (a fully transparent send without
-        // change) go by txid to the configured node only, never to the
-        // fallback endpoint (`gygesd::sync`); the node already sees every
-        // broadcast, so a public lookup there discloses nothing new.
-        // Without a mode upstream's status work fails closed.
-        .with_status_mode(TransactionStatusMode::Public);
-        // The daemon's umask makes this a no-op; tests and tools without it
-        // still get a private file.
-        perms::set_mode(path, 0o600).map_err(|source| RegistryError::Io {
-            context: "cannot chmod",
-            path: path.to_path_buf(),
-            source,
-        })?;
-        // Upstream's schema plus Gyges' own `ext_gyges_*` tables, migrated
-        // together (docs/architecture.md Data model §5).
+        let mut wallet =
+            open_wallet_db(path, self.params, false).map_err(|e| wallet_error(key_id, e))?;
         let migrator =
             WalletMigrator::new().with_external_migrations(vec![Box::new(crate::db::MIGRATION)]);
         match migrator.init_or_migrate(&mut wallet) {
@@ -655,7 +655,20 @@ impl KeyRegistry {
         let dir = self.reserve_dir(key_id)?;
         let result = (|| {
             let fingerprint = self.write_seed(&dir, key_id, entropy, passphrase)?;
-            let profile = self.seeded_profile(key_id, SigningMode::SignerOnly, fingerprint, label);
+            let profile = KeyProfile {
+                schema_version: profile::SCHEMA_VERSION,
+                key_id: key_id.to_string(),
+                network: self.network,
+                created_at: profile::now_rfc3339(),
+                spend_pools: Pool::ALL.to_vec(),
+                receive_pools: Vec::new(),
+                mode: ModeConfig::SignerOnly {
+                    seed_format: SEED_FORMAT_AGE_SCRYPT_V1.into(),
+                    seed_fingerprint: fingerprint,
+                    account_index: 0,
+                },
+                label,
+            };
             self.write_profile(&dir, key_id, &profile)?;
             Ok(KeyEntry::new(profile, dir.clone(), self.params, None))
         })();
@@ -693,16 +706,16 @@ impl KeyRegistry {
                 schema_version: profile::SCHEMA_VERSION,
                 key_id: key_id.to_string(),
                 network: self.network,
-                signing_mode: SigningMode::KeystoneQr,
-                birthday_height: Some(req.birthday.height),
                 created_at: profile::now_rfc3339(),
                 spend_pools: pools.clone(),
                 receive_pools: pools,
-                seed_format: None,
-                seed_fingerprint: Some(hex::encode(req.seed_fingerprint.to_bytes())),
-                device_version: Some(req.device_version),
-                account_index: u32::from(req.account_index),
-                ufvk: Some(req.ufvk.encode(&self.params)),
+                mode: ModeConfig::KeystoneQr {
+                    birthday_height: req.birthday.height,
+                    seed_fingerprint: req.seed_fingerprint.to_bytes(),
+                    device_version: req.device_version,
+                    account_index: u32::from(req.account_index),
+                    ufvk: req.ufvk.encode(&self.params),
+                },
                 label: req.label,
             };
             self.write_profile(&dir, key_id, &profile)?;
@@ -714,33 +727,6 @@ impl KeyRegistry {
             ))
         })();
         self.finish_create(dir, result)
-    }
-
-    /// The profile of a new key whose seed was just written: spends from
-    /// every pool and receives to none (a signer), account 0.
-    fn seeded_profile(
-        &self,
-        key_id: &str,
-        signing_mode: SigningMode,
-        fingerprint: String,
-        label: Option<String>,
-    ) -> KeyProfile {
-        KeyProfile {
-            schema_version: profile::SCHEMA_VERSION,
-            key_id: key_id.to_string(),
-            network: self.network,
-            signing_mode,
-            birthday_height: None,
-            created_at: profile::now_rfc3339(),
-            spend_pools: Pool::ALL.to_vec(),
-            receive_pools: Vec::new(),
-            seed_format: Some(SEED_FORMAT_AGE_SCRYPT_V1.into()),
-            seed_fingerprint: Some(fingerprint),
-            device_version: None,
-            account_index: 0,
-            ufvk: None,
-            label,
-        }
     }
 
     fn populate_local_seed(
@@ -775,17 +761,19 @@ impl KeyRegistry {
         drop(seed);
 
         let profile = KeyProfile {
-            birthday_height: Some(req.birthday.height),
-            // Every pool is spent from (Sapling since M6: the proof
-            // generation key is inserted inside the sending stream,
-            // docs/security.md §6 item 1). After NU6.3 every shielded output
-            // the wallet libraries build is Ironwood and the ZIP 318
-            // turnstile keeps value out of Orchard, so Ironwood is both
-            // spent from and received to (docs/decisions.md §2.3).
+            schema_version: profile::SCHEMA_VERSION,
+            key_id: key_id.to_string(),
+            network: self.network,
+            created_at: profile::now_rfc3339(),
             spend_pools: Pool::ALL.to_vec(),
             receive_pools: Pool::ALL.to_vec(),
-            account_index: req.account_index,
-            ..self.seeded_profile(key_id, SigningMode::LocalSeed, fingerprint, req.label)
+            mode: ModeConfig::LocalSeed {
+                birthday_height: req.birthday.height,
+                seed_format: SEED_FORMAT_AGE_SCRYPT_V1.into(),
+                seed_fingerprint: fingerprint,
+                account_index: req.account_index,
+            },
+            label: req.label,
         };
         self.write_profile(dir, key_id, &profile)?;
         Ok(KeyEntry::new(
@@ -796,14 +784,14 @@ impl KeyRegistry {
         ))
     }
 
-    /// Encrypt and write `seed.age`; returns the hex ZIP 32 seed fingerprint.
+    /// Encrypt and write `seed.age`; returns the raw ZIP 32 seed fingerprint.
     fn write_seed(
         &self,
         dir: &Path,
         key_id: &str,
         entropy: &Entropy,
         passphrase: SecretString,
-    ) -> Result<String, RegistryError> {
+    ) -> Result<[u8; 32], RegistryError> {
         let vault_err = |source| RegistryError::Vault {
             key_id: key_id.to_string(),
             source,
@@ -814,7 +802,7 @@ impl KeyRegistry {
         let seed = vault::seed_from_entropy(entropy);
         let fp = SeedFingerprint::from_seed(seed.expose_secret())
             .ok_or_else(|| RegistryError::Invalid("seed length out of range".into()))?;
-        Ok(hex::encode(fp.to_bytes()))
+        Ok(fp.to_bytes())
     }
 
     fn write_profile(
@@ -847,7 +835,7 @@ impl KeyRegistry {
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(entry.key_id().to_string(), entry.clone());
-                tracing::info!(key_id = entry.key_id(), mode = %entry.profile.signing_mode, "key created");
+                tracing::info!(key_id = entry.key_id(), mode = %entry.profile.signing_mode(), "key created");
                 Ok(entry)
             }
             Err(e) => {
@@ -935,7 +923,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(key.key_id(), "main");
-        assert_eq!(key.profile().birthday_height, Some(1));
+        assert_eq!(key.profile().birthday_height(), Some(1));
         // Nothing scanned: the block before the birthday, as sync status says.
         assert_eq!(key.scanned_tip(), 0);
         assert_eq!(key.highest_scanned(), 0);
@@ -985,7 +973,14 @@ mod tests {
         assert_eq!(reg.key_ids(), ["main"]);
         let key = reg.resolve("main").unwrap();
         assert_eq!(key.ufvk().as_deref(), Some(ufvk.as_str()));
-        assert_eq!(key.profile().seed_fingerprint.as_ref().unwrap().len(), 64);
+        assert_eq!(
+            key.profile()
+                .seed_fingerprint_hex()
+                .as_deref()
+                .unwrap()
+                .len(),
+            64
+        );
         assert!(matches!(reg.resolve(""), Err(RegistryError::NoDefault)));
         reg.set_default_key("main").unwrap();
         assert_eq!(reg.resolve("").unwrap().key_id(), "main");
@@ -1007,8 +1002,8 @@ mod tests {
             .unwrap();
         assert_eq!(a.ufvk(), again.ufvk());
         assert_eq!(
-            a.profile().seed_fingerprint,
-            again.profile().seed_fingerprint
+            a.profile().seed_fingerprint(),
+            again.profile().seed_fingerprint()
         );
         let other = reg
             .create_local_seed(req("c", &vault::generate_entropy(), &b))
@@ -1035,7 +1030,7 @@ mod tests {
 
         let path = |id: &str| home.key_dir(Network::Regtest, id).join(PROFILE_FILE);
         let rewrite = |id: &str, pools: &[Pool]| {
-            let mut p = KeyProfile::load(&path(id)).unwrap();
+            let mut p = KeyProfile::load_validated(&path(id), Network::Regtest, id).unwrap();
             p.spend_pools = pools.to_vec();
             p.save(&path(id)).unwrap();
         };
@@ -1045,7 +1040,9 @@ mod tests {
         let reg = KeyRegistry::open(home.clone(), Network::Regtest, &config("")).unwrap();
         assert_eq!(reg.resolve("old").unwrap().profile().spend_pools, Pool::ALL);
         assert_eq!(
-            KeyProfile::load(&path("old")).unwrap().spend_pools,
+            KeyProfile::load_validated(&path("old"), Network::Regtest, "old")
+                .unwrap()
+                .spend_pools,
             Pool::ALL
         );
         assert_eq!(
@@ -1053,8 +1050,15 @@ mod tests {
             [Pool::Ironwood]
         );
 
-        let mut keystone = KeyProfile::load(&path("old")).unwrap();
-        keystone.signing_mode = SigningMode::KeystoneQr;
+        let mut keystone =
+            KeyProfile::load_validated(&path("old"), Network::Regtest, "old").unwrap();
+        keystone.mode = ModeConfig::KeystoneQr {
+            birthday_height: 1,
+            seed_fingerprint: [0u8; 32],
+            device_version: "1.0.0".into(),
+            account_index: 0,
+            ufvk: "uview1x".into(),
+        };
         keystone.spend_pools = profile::PRE_SAPLING_LOCAL_SEED_SPEND_POOLS.to_vec();
         assert!(!keystone.upgrade());
     }
@@ -1068,14 +1072,14 @@ mod tests {
             .unwrap();
         assert!(key.wallet().is_none());
         assert_eq!(key.ufvk(), None);
-        assert_eq!(key.profile().birthday_height, None);
+        assert_eq!(key.profile().birthday_height(), None);
         let dir = home.key_dir(Network::Regtest, "box");
         assert!(dir.join(SEED_FILE).is_file());
         assert!(!dir.join(WALLET_FILE).exists());
         let reg = KeyRegistry::open(home, Network::Regtest, &config("")).unwrap();
         assert_eq!(
-            reg.resolve("box").unwrap().profile().signing_mode,
-            SigningMode::SignerOnly
+            reg.resolve("box").unwrap().profile().signing_mode(),
+            crate::SigningMode::SignerOnly
         );
     }
 
@@ -1099,16 +1103,14 @@ mod tests {
             schema_version: profile::SCHEMA_VERSION,
             key_id: "empty".into(),
             network: Network::Mainnet,
-            signing_mode: SigningMode::SignerOnly,
-            birthday_height: None,
             created_at: profile::now_rfc3339(),
             spend_pools: vec![Pool::Orchard],
             receive_pools: vec![],
-            seed_format: Some(SEED_FORMAT_AGE_SCRYPT_V1.into()),
-            seed_fingerprint: Some("00".repeat(32)),
-            device_version: None,
-            account_index: 0,
-            ufvk: None,
+            mode: ModeConfig::SignerOnly {
+                seed_format: SEED_FORMAT_AGE_SCRYPT_V1.into(),
+                seed_fingerprint: [0u8; 32],
+                account_index: 0,
+            },
             label: None,
         };
         p.save(&keys.join("empty").join(PROFILE_FILE)).unwrap();

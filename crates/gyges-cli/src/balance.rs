@@ -4,10 +4,11 @@
 use std::fmt::Write as _;
 
 use clap::Args;
-use gyges_proto::v1::{GetBalanceRequest, GetBalanceResponse, Pool};
+use gyges_proto::v1::{GetBalanceRequest, GetBalanceResponse};
 
 use crate::amount::format_zec;
 use crate::client::Ctx;
+use crate::display::pool_name;
 use crate::exit::CliError;
 
 #[derive(Debug, Clone, Args)]
@@ -28,16 +29,6 @@ pub async fn run(ctx: &Ctx, args: BalanceArgs) -> Result<(), CliError> {
         .await?
         .into_inner();
     ctx.print(&resp, || render(&resp))
-}
-
-pub fn pool_name(pool: Pool) -> &'static str {
-    match pool {
-        Pool::Unspecified => "unknown",
-        Pool::Transparent => "transparent",
-        Pool::Sapling => "sapling",
-        Pool::Orchard => "orchard",
-        Pool::Ironwood => "ironwood",
-    }
 }
 
 /// Human-readable table.
@@ -80,7 +71,7 @@ pub fn render(b: &GetBalanceResponse) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gyges_proto::v1::PoolBalance;
+    use gyges_proto::v1::{Pool, PoolBalance};
 
     #[test]
     fn table_lists_pools_and_totals() {

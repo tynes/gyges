@@ -112,7 +112,7 @@ pub fn stream_logs(
     })
 }
 
-pub fn inspect(ctx: &Ctx, tx: &mpsc::UnboundedSender<Event>, address: String) {
+pub fn inspect(ctx: &Ctx, tx: &mpsc::UnboundedSender<Event>, id: u64, address: String) {
     let req = InspectAddressRequest {
         address: address.clone(),
     };
@@ -120,7 +120,11 @@ pub fn inspect(ctx: &Ctx, tx: &mpsc::UnboundedSender<Event>, address: String) {
         ctx,
         tx,
         move |mut c| async move { c.inspect_address(req).await.map(|r| r.into_inner()) },
-        move |result| Event::Inspected { address, result },
+        move |result| Event::Inspected {
+            id,
+            address,
+            result,
+        },
     );
 }
 

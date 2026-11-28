@@ -97,7 +97,7 @@ fn prune_race_stalls_without_a_fallback_then_backfills_through_zaino() {
     fb.mine(100);
     let log = fb.node.log_path();
     let (mut fx, pw, _) = funded_wallet(&fb.node);
-    let (shield_txid, _) = shield(&fx, &pw, &log, |_| {
+    let (shield_txid, _) = shield(&fx, "main", &pw, &log, |_| {
         fb.mine(2);
     });
 
@@ -107,7 +107,10 @@ fn prune_race_stalls_without_a_fallback_then_backfills_through_zaino() {
     let run = fx.gyges(&["-k", "bob", "address", "current"]).ok();
     let bob_ua = run.stdout.trim().to_string();
     sync_wait(&fx, "bob", &["--until", "spendable"]);
-    let pay_txid = send(&fx, &pw, &log, &bob_ua, "1").stdout.trim().to_string();
+    let pay_txid = send(&fx, "main", &pw, &log, &bob_ua, "1")
+        .stdout
+        .trim()
+        .to_string();
 
     // The daemon stops with the payment in the mempool; the chain moves on.
     fx.stop_daemon();

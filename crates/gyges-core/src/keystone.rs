@@ -34,9 +34,27 @@ use zcash_client_backend::data_api::wallet::{
 use zcash_keys::keys::UnifiedFullViewingKey;
 use zip32::fingerprint::SeedFingerprint;
 
-use crate::db::sessions::Protocol;
 use crate::network::Network;
 use crate::pczt_io::{TAG_KEY_ID, TAG_NETWORK, TAG_SESSION_ID};
+
+/// The two Keystone signing protocols.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeystoneProtocol {
+    /// Shielded-only batch protocol (`zcash-sign-batch` → `zcash-batch-sig-result`).
+    Batch,
+    /// Full single-PCZT protocol (`zcash-pczt` both ways), required for
+    /// transactions with transparent inputs.
+    Pczt,
+}
+
+impl KeystoneProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KeystoneProtocol::Batch => "keystone-batch",
+            KeystoneProtocol::Pczt => "keystone-pczt",
+        }
+    }
+}
 
 /// Why a device's answer was refused. The session stays open: the user can
 /// scan the device again.
@@ -68,23 +86,44 @@ pub enum DeviceError {
 
 /// Which protocol a PCZT goes by: the single-PCZT one when it spends a
 /// transparent input, the batch one otherwise.
-pub fn protocol_for(pczt: &Pczt) -> Protocol {
+pub fn protocol_for(pczt: &Pczt) -> KeystoneProtocol {
     if pczt.transparent().inputs().is_empty() {
-        Protocol::KeystoneBatch
+        KeystoneProtocol::Batch
     } else {
-        Protocol::KeystonePczt
+        KeystoneProtocol::Pczt
+    }
+}
+
+/// Protocol-specific request metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeviceRequestKind {
+    /// Batch protocol with its 16-byte request id echoed in the device answer.
+    Batch { request_id: Vec<u8> },
+    /// Single-PCZT protocol.
+    Pczt,
+}
+
+impl DeviceRequestKind {
+    pub fn protocol(&self) -> KeystoneProtocol {
+        match self {
+            DeviceRequestKind::Batch { .. } => KeystoneProtocol::Batch,
+            DeviceRequestKind::Pczt => KeystoneProtocol::Pczt,
+        }
     }
 }
 
 /// What the device is shown.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceRequest {
-    pub protocol: Protocol,
+    pub kind: DeviceRequestKind,
     /// The CBOR body of the `zcash-sign-batch` or `zcash-pczt` UR.
     pub payload: Vec<u8>,
-    /// The batch protocol's request id (16 random bytes), echoed in the
-    /// answer.
-    pub request_id: Option<Vec<u8>>,
+}
+
+impl DeviceRequest {
+    pub fn protocol(&self) -> KeystoneProtocol {
+        self.kind.protocol()
+    }
 }
 
 /// Remove Gyges' `gyges.*` tags from the global proprietary map.
@@ -100,11 +139,11 @@ pub fn strip_gyges_tags(pczt: Pczt) -> Pczt {
 
 /// The device's view of `pczt` under `protocol`, before CBOR: upstream's
 /// batch view, or its full signer view. `pczt` is the unproven PCZT.
-pub fn device_view(pczt: &Pczt, protocol: Protocol) -> Pczt {
+pub fn device_view(pczt: &Pczt, protocol: KeystoneProtocol) -> Pczt {
     let stripped = strip_gyges_tags(pczt.clone());
     match protocol {
-        Protocol::KeystoneBatch => redact_pczt_for_batch_signer(&stripped),
-        _ => redact_pczt_for_signer(&stripped, SignerView::Full),
+        KeystoneProtocol::Batch => redact_pczt_for_batch_signer(&stripped),
+        KeystoneProtocol::Pczt => redact_pczt_for_signer(&stripped, SignerView::Full),
     }
 }
 
@@ -113,8 +152,8 @@ pub fn device_request(pczt: &Pczt) -> Result<DeviceRequest, DeviceError> {
     let protocol = protocol_for(pczt);
     let view = device_view(pczt, protocol);
     let pczt_err = |e: &dyn std::fmt::Debug| DeviceError::Pczt(format!("{e:?}"));
-    let (payload, request_id) = match protocol {
-        Protocol::KeystoneBatch => {
+    let (payload, kind) = match protocol {
+        KeystoneProtocol::Batch => {
             let mut id = vec![0u8; 16];
             rand::rngs::SysRng
                 .try_fill_bytes(&mut id)
@@ -126,35 +165,44 @@ pub fn device_request(pczt: &Pczt) -> Result<DeviceRequest, DeviceError> {
                 request_id: id.clone(),
                 data,
             };
-            (payload, Some(id))
+            (payload, DeviceRequestKind::Batch { request_id: id })
         }
-        _ => (
+        KeystoneProtocol::Pczt => (
             gyges_qr::Payload::Pczt(view.serialize().map_err(|e| pczt_err(&e))?),
-            None,
+            DeviceRequestKind::Pczt,
         ),
     };
     let cbor = payload
-        .to_cbor()
+        .into_cbor()
         .map_err(|e| DeviceError::Pczt(e.to_string()))?;
     Ok(DeviceRequest {
-        protocol,
+        kind,
         payload: cbor,
-        request_id,
     })
+}
+
+/// The device's answer to apply to the proven PCZT.
+#[derive(Debug)]
+pub enum DeviceAnswer<'a> {
+    Batch {
+        request_id: &'a [u8],
+        payload: Vec<u8>,
+    },
+    Pczt {
+        payload: Vec<u8>,
+    },
 }
 
 /// Apply the device's answer (the CBOR body of its UR) to the proven copy.
 /// The caller still runs the Verifier and checks that every signature is
 /// present.
-pub fn apply_answer(
-    protocol: Protocol,
-    proven: Pczt,
-    request_id: Option<&[u8]>,
-    answer: Vec<u8>,
-) -> Result<Pczt, DeviceError> {
-    match protocol {
-        Protocol::KeystoneBatch => apply_batch(proven, request_id.unwrap_or_default(), answer),
-        _ => combine_single(proven, answer),
+pub fn apply_answer(proven: Pczt, answer: DeviceAnswer<'_>) -> Result<Pczt, DeviceError> {
+    match answer {
+        DeviceAnswer::Batch {
+            request_id,
+            payload,
+        } => apply_batch(proven, request_id, payload),
+        DeviceAnswer::Pczt { payload } => combine_single(proven, payload),
     }
 }
 
@@ -424,24 +472,13 @@ pub mod emulator {
         };
         let view = Pczt::parse(&bytes).expect("a PCZT");
         let ask = orchard::keys::SpendAuthorizingKey::from(device.usk.orchard());
-        let coin = bip32::ChildNumber(device.coin_type | bip32::ChildNumber::HARDENED_FLAG);
-        let mut paths = Vec::new();
-        let view = pczt::roles::verifier::Verifier::new(view)
-            .with_transparent::<std::convert::Infallible, _>(|bundle| {
-                for input in bundle.inputs() {
-                    paths.push(
-                        input
-                            .bip32_derivation()
-                            .values()
-                            .find_map(|d| d.extract_bip_44_fields(&device.fingerprint, coin))
-                            .map(|(_, scope, index)| (scope, index))
-                            .expect("every input names the device's seed"),
-                    );
-                }
-                Ok(())
-            })
-            .expect("transparent bundle")
-            .finish();
+        let (view, derivations) =
+            crate::tx::transparent_derivations(view, &device.fingerprint, device.coin_type, None)
+                .expect("transparent bundle");
+        let paths: Vec<_> = derivations
+            .into_iter()
+            .map(|d| d.expect("every input names the device's seed"))
+            .collect();
         let (n_orchard, n_ironwood) = (
             view.orchard().actions().len(),
             view.ironwood().actions().len(),

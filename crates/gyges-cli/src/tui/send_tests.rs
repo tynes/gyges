@@ -126,11 +126,26 @@ fn the_recipient_is_inspected_once_typing_pauses() {
     app.on_tick(now);
     assert!(app.take_actions().is_empty(), "not yet");
     app.on_tick(now + Duration::from_secs(1));
+    let id = app.send_id;
     assert_eq!(
         app.take_actions(),
-        vec![Action::Inspect("uregtest1x".into())]
+        vec![Action::Inspect {
+            id,
+            address: "uregtest1x".into()
+        }]
     );
+    // Stale inspect response from an earlier send_id is ignored.
     app.on_event(Event::Inspected {
+        id: id - 1,
+        address: "uregtest1x".into(),
+        result: Ok(InspectAddressResponse {
+            valid: true,
+            ..Default::default()
+        }),
+    });
+    assert!(!render(&app, 140, 30).contains("invalid:"));
+    app.on_event(Event::Inspected {
+        id,
         address: "uregtest1x".into(),
         result: Ok(InspectAddressResponse {
             valid: false,
@@ -206,7 +221,7 @@ fn a_passphrase_send_from_form_to_txid() {
             .any(|t| t.text.starts_with("Send: broadcast abab"))
     );
     press(&mut app, KeyCode::Enter);
-    assert!(app.send.is_none());
+    assert!(app.send_stage().is_none());
 }
 
 #[test]
@@ -223,7 +238,7 @@ fn the_confirmation_shows_the_proposal_and_esc_goes_back() {
     assert!(s.contains("Total debit: 0.50010000 ZEC"), "{s}");
     assert!(s.contains("Send 0.50010000 ZEC in total?"), "{s}");
     press(&mut app, KeyCode::Esc);
-    assert!(matches!(app.send, Some(Stage::Form(_))));
+    assert!(matches!(app.send_stage(), Some(Stage::Form(_))));
     assert!(app.take_actions().is_empty(), "nothing was sent");
 
     // A refused dry run returns to the form with the reason.
@@ -314,7 +329,7 @@ fn a_keystone_send_shows_the_request_and_takes_a_pasted_answer() {
     )
     .unwrap();
     app.on_paste(&request.join("\n"));
-    assert!(render(&app, 160, 70).contains("is it the request?"));
+    assert!(render(&app, 160, 70).contains("is that the request?"));
     assert!(app.take_actions().is_empty());
     let answer_cbor = vec![0xa1u8, 0x01, 0x02];
     let answer = crate::keystone::frame_lines(
@@ -375,16 +390,35 @@ fn the_camera_is_asked_with_f2_and_its_answer_is_sent() {
         })),
     );
     press(&mut app, KeyCode::F(2));
+    let id = app.send_id;
     assert_eq!(
         app.take_actions(),
         vec![Action::ScanCamera {
+            id,
             answer: gyges_qr::ur_types::ZCASH_PCZT,
             request: vec![1, 2, 3]
         }]
     );
-    app.on_event(Event::ScanProgress((1, 4)));
+    // Stale scan events from an earlier send_id are ignored.
+    app.on_event(Event::ScanProgress {
+        id: id - 1,
+        fragments: (3, 4),
+    });
+    assert!(!render(&app, 160, 60).contains("3 of 4 fragments"));
+    app.on_event(Event::ScanProgress {
+        id,
+        fragments: (1, 4),
+    });
     assert!(render(&app, 160, 60).contains("1 of 4 fragments"));
-    app.on_event(Event::Scanned(Ok(vec![9])));
+    app.on_event(Event::Scanned {
+        id: id - 1,
+        result: Ok(vec![8]),
+    });
+    assert!(app.take_actions().is_empty());
+    app.on_event(Event::Scanned {
+        id,
+        result: Ok(vec![9]),
+    });
     assert_eq!(
         app.take_actions(),
         vec![Action::Reply(SendReply::Keystone(vec![9]))]
@@ -401,7 +435,11 @@ fn the_camera_is_asked_with_f2_and_its_answer_is_sent() {
             ..Default::default()
         })),
     );
-    app.on_event(Event::Scanned(Err("no camera".into())));
+    let id = app.send_id;
+    app.on_event(Event::Scanned {
+        id,
+        result: Err("no camera".into()),
+    });
     assert!(render(&app, 160, 60).contains("camera: no camera; paste the frames instead"));
     press(&mut app, KeyCode::Esc);
     assert_eq!(
@@ -415,7 +453,7 @@ fn keys_that_cannot_sign_here_do_not_open_the_form() {
     for mode in [SigningMode::WatchOnly, SigningMode::SignerOnly] {
         let mut app = app_with(mode);
         press(&mut app, KeyCode::Char('s'));
-        assert!(app.send.is_none());
+        assert!(app.send_stage().is_none());
         assert!(
             app.toasts.last().unwrap().text.contains("main is"),
             "{:?}",
@@ -442,9 +480,9 @@ fn shield_needs_only_a_threshold_and_stale_answers_are_dropped() {
         update: SendUpdate::DryRun(Ok(proposal())),
     });
     assert!(
-        matches!(app.send, Some(Stage::Proposing(_))),
+        matches!(app.send_stage(), Some(Stage::Proposing { .. })),
         "{:?}",
-        app.send
+        app.send_stage()
     );
     assert_eq!(format!("{:?}", Secret::from("x")), "Secret(…)");
 }

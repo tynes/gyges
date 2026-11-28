@@ -39,6 +39,11 @@ ignore = [
     # cache) and never one from elsewhere. Remove once Zakura moves to
     # rusqlite 0.41.
     { id = "RUSTSEC-2026-0459", reason = "no rusqlite 0.41 path through zakura-client-sqlite / arti; Gyges opens only databases it created in its own private data directory" },
+    # humantime 2.4 unmaintained (no vulnerability; no upstream replacement yet).
+    # Pulled in transitively by arti-client / tor-* crates (via
+    # zakura-client-backend) as well as gyges-core and gyges-cli for duration
+    # parsing and RFC 3339 formatting.
+    { id = "RUSTSEC-2026-0542", reason = "unmaintained notice only (no vulnerability); also transitive via arti-client 0.35 / tor-* crates" },
 ]
 
 [licenses]

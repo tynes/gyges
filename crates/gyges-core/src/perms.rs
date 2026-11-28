@@ -150,20 +150,42 @@ pub fn create_private_file(path: &Path) -> io::Result<fs::File> {
         .open(path)
 }
 
-/// Replace `path` with `bytes` so that a crash leaves the old contents or
-/// the new, never a torn file: write `<path>.tmp` with mode `0600`, `fsync`
-/// it, rename it over `path`, then `fsync` the directory (best effort) so
-/// the rename itself survives a power loss.
-pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn write_atomic_inner(path: &Path, bytes: &[u8], create_new: bool) -> io::Result<()> {
     use std::io::Write as _;
+    if create_new && path.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} already exists", path.display()),
+        ));
+    }
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    let mut f = create_private_file(&tmp)?;
+
+    struct Cleanup<'a>(&'a Path, bool);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            if self.1 {
+                let _ = fs::remove_file(self.0);
+            }
+        }
+    }
+
+    let mut f = if create_new {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?
+    } else {
+        create_private_file(&tmp)?
+    };
+    let mut cleanup = Cleanup(&tmp, true);
     f.write_all(bytes)?;
     f.sync_all()?;
     drop(f);
     fs::rename(&tmp, path)?;
+    cleanup.1 = false;
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -172,6 +194,20 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = dir.sync_all();
     }
     Ok(())
+}
+
+/// Replace `path` with `bytes` so that a crash leaves the old contents or
+/// the new, never a torn file: write `<path>.tmp` with mode `0600`, `fsync`
+/// it, rename it over `path`, then `fsync` the directory (best effort) so
+/// the rename itself survives a power loss.
+pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_inner(path, bytes, false)
+}
+
+/// Like [`write_private_atomic`], refusing to overwrite an existing `path`
+/// and cleaning up `<path>.tmp` on failure.
+pub fn write_private_new_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_inner(path, bytes, true)
 }
 
 /// Set a path to exactly `mode`.

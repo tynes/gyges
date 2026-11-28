@@ -68,9 +68,9 @@ impl Payload {
         }
     }
 
-    /// The CBOR body of the UR.
-    pub fn to_cbor(&self) -> Result<Vec<u8>, QrError> {
-        let cbor: Result<Vec<u8>, _> = match self.clone() {
+    /// The CBOR body of the UR, consuming `self` without cloning.
+    pub fn into_cbor(self) -> Result<Vec<u8>, QrError> {
+        let cbor: Result<Vec<u8>, _> = match self {
             Payload::Accounts(a) => {
                 let mut v = ZcashAccounts::new(
                     a.seed_fingerprint,
@@ -93,6 +93,11 @@ impl Payload {
             } => ZcashBatchSigResult::new(request_id, data, firmware_version).try_into(),
         };
         cbor.map_err(|e| QrError::Cbor(e.to_string()))
+    }
+
+    /// The CBOR body of the UR.
+    pub fn to_cbor(&self) -> Result<Vec<u8>, QrError> {
+        self.clone().into_cbor()
     }
 
     /// Decode the CBOR body of a UR of type `ur_type`.

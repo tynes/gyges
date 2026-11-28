@@ -121,7 +121,7 @@ pub(crate) fn wait_or_kill(child: &mut Child, timeout: Duration) -> Option<ExitS
 }
 
 /// A loopback port nobody listens on (yet).
-pub(crate) fn free_port() -> u16 {
+pub fn free_port() -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
     l.local_addr().unwrap().port()
 }
@@ -202,4 +202,52 @@ pub(crate) fn move_into_place(staged: &Path, dir: &Path, bin: &Path) -> anyhow::
     };
     let _ = fs::remove_dir_all(staged);
     result
+}
+
+/// Ensure a pinned binary exists at `dir.join(bin_rel)`: return it immediately
+/// when cached, otherwise download `url`, verify its `sha256`, unpack the
+/// tarball into a temporary work directory, invoke `populate(work_dir, staging_dir)`
+/// to place the final directory tree into `staging_dir`, and atomically move
+/// `staging_dir` into `dir`.
+pub(crate) fn ensure_pinned_binary(
+    dir: &Path,
+    bin_rel: &str,
+    archive_name: &str,
+    url: &str,
+    sha256: &str,
+    populate: impl FnOnce(&Path, &Path) -> anyhow::Result<()>,
+) -> anyhow::Result<PathBuf> {
+    let bin = dir.join(bin_rel);
+    if bin.is_file() {
+        return Ok(bin);
+    }
+    if dir.exists() {
+        eprintln!("removing incomplete {}", dir.display());
+        fs::remove_dir_all(dir).with_context(|| format!("remove incomplete {}", dir.display()))?;
+    }
+    let cache_root = regtest_bin_dir();
+    fs::create_dir_all(&cache_root)?;
+    let work = tempfile::Builder::new().prefix("regtest-bin-").tempdir()?;
+    let staging = cache_root.join(format!(
+        "{}.{}.stage",
+        dir.file_name().unwrap().to_string_lossy(),
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging)?;
+    let result = (|| {
+        let archive = work.path().join(archive_name);
+        download_verified(url, &archive, sha256)?;
+        untar(&archive, work.path())?;
+        let _ = fs::remove_file(&archive);
+        populate(work.path(), &staging)?;
+        if !staging.join(bin_rel).is_file() {
+            bail!("{archive_name} did not produce {bin_rel}");
+        }
+        move_into_place(&staging, dir, &bin)
+    })();
+    let _ = fs::remove_dir_all(&staging);
+    drop(work);
+    result?;
+    Ok(bin)
 }

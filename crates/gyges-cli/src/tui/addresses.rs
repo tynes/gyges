@@ -22,7 +22,7 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
-use crate::balance::pool_name;
+use crate::display::pool_name;
 
 use super::app::App;
 use super::ui::{bad, centered, dim, key_style, warn};
@@ -164,7 +164,7 @@ pub fn qr_size(lines: &[String]) -> (u16, u16) {
 }
 
 /// The code drawn white on black: blocks are the light modules.
-fn qr_widget(lines: &[String]) -> Paragraph<'static> {
+pub(super) fn qr_widget(lines: &[String]) -> Paragraph<'static> {
     let style = Style::new().fg(Color::White).bg(Color::Black);
     Paragraph::new(
         lines
@@ -240,17 +240,12 @@ fn receiver_text(r: &Receiver) -> String {
 }
 
 /// Why the selected key has no address to show, when it has none.
-fn no_address_reason(app: &App) -> Option<String> {
-    let Some(k) = app.selected_key() else {
-        return Some("No key selected.".into());
-    };
-    if app.airgapped() {
-        return Some("Air-gapped daemon: addresses are not served.".into());
-    }
-    if k.signing_mode() == gyges_proto::v1::SigningMode::SignerOnly {
-        return Some("signer-only profile: it has no wallet to receive into.".into());
-    }
-    None
+fn no_address_reason(app: &App) -> Option<&'static str> {
+    app.wallet_unavailable_reason(
+        "No key selected.",
+        "Air-gapped daemon: addresses are not served.",
+        "signer-only profile: it has no wallet to receive into.",
+    )
 }
 
 pub fn draw_tab(f: &mut Frame, area: Rect, app: &App) {
@@ -518,7 +513,7 @@ mod tests {
     }
 
     use crate::tui::app::tests::{info_with, key, press};
-    use crate::tui::app::{Action, Event};
+    use crate::tui::app::{Action, Event, Overlay};
     use crate::tui::ui::tests::render;
     use crossterm::event::KeyCode;
     use std::time::Duration;
@@ -546,7 +541,7 @@ mod tests {
     fn r_opens_the_qr_and_loads_both_forms() {
         let mut app = receiving_app();
         press(&mut app, KeyCode::Char('r'));
-        assert_eq!(app.modal, Some(Modal::Qr));
+        assert_eq!(app.receive_modal(), Some(&Modal::Qr));
         assert_eq!(
             app.take_actions(),
             vec![
@@ -566,7 +561,7 @@ mod tests {
         assert!(s.contains("█"), "the code is drawn: {s}");
         assert!(s.contains("uregtest1short"), "{s}");
         press(&mut app, KeyCode::Esc);
-        assert!(app.modal.is_none());
+        assert!(app.receive_modal().is_none());
     }
 
     #[test]
@@ -620,12 +615,16 @@ mod tests {
             key_id: "main".into(),
             result: Ok(made),
         });
-        assert_eq!(app.modal, Some(Modal::Qr), "a new address shows its code");
+        assert_eq!(
+            app.receive_modal(),
+            Some(&Modal::Qr),
+            "a new address shows its code"
+        );
         assert_eq!(
             app.book.address("main", AddrView::Unified),
             Some("uregtest1fresh")
         );
-        app.modal = None;
+        app.overlay = Overlay::None;
         press(&mut app, KeyCode::Char('4'));
         let s = render(&app, 160, 40);
         assert!(s.contains("derived in this session"), "{s}");
@@ -660,7 +659,7 @@ mod tests {
         k.signing_mode = gyges_proto::v1::SigningMode::SignerOnly as i32;
         app.on_event(Event::Info(Box::new(info_with(vec![k]))));
         press(&mut app, KeyCode::Char('r'));
-        assert!(app.modal.is_none() && app.take_actions().is_empty());
+        assert!(app.receive_modal().is_none() && app.take_actions().is_empty());
         press(&mut app, KeyCode::Char('4'));
         assert!(render(&app, 120, 20).contains("no wallet to receive into"));
     }

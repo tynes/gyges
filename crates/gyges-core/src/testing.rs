@@ -650,6 +650,17 @@ impl ChainBackend for MemChain {
         })
     }
 
+    fn subtree_roots(
+        &self,
+        _pool: ShieldedPool,
+        _start_index: u32,
+        _max_entries: u32,
+    ) -> BoxFuture<'_, Result<Vec<gyges_chain::SubtreeRoot>, ChainError>> {
+        Box::pin(async move { Ok(Vec::new()) })
+    }
+}
+
+impl gyges_chain::LocalNodeBackend for MemChain {
     fn mempool_txids(&self) -> BoxFuture<'_, Result<Vec<[u8; 32]>, ChainError>> {
         Box::pin(async move {
             self.delay(1).await;
@@ -663,6 +674,39 @@ impl ChainBackend for MemChain {
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, ChainError>> {
         Box::pin(async move { Ok(None) })
     }
+}
+
+/// A node that answers from a fixed tip and empty trees, for tests of the
+/// code above `ChainBackend`.
+#[derive(Clone, Debug)]
+pub struct FixedChain {
+    pub tip: u32,
+    pub retained_from: u32,
+    /// `getblockchaininfo.estimatedheight`; `None` reports none.
+    pub estimated: Option<u32>,
+}
+
+impl FixedChain {
+    fn bounds(&self) -> NodeBounds {
+        NodeBounds {
+            tip_height: BlockHeight::from_u32(self.tip),
+            tip_hash: [0xaa; 32],
+            retained_from: BlockHeight::from_u32(self.retained_from),
+            estimated_height: self.estimated.map(BlockHeight::from_u32),
+        }
+    }
+
+    fn hash_of(height: u32) -> [u8; 32] {
+        let mut b = [0xaa; 32];
+        b[..4].copy_from_slice(&height.to_le_bytes());
+        b
+    }
+}
+
+impl ChainBackend for FixedChain {
+    fn source(&self) -> Source {
+        Source::Node
+    }
 
     fn subtree_roots(
         &self,
@@ -671,6 +715,93 @@ impl ChainBackend for MemChain {
         _max_entries: u32,
     ) -> BoxFuture<'_, Result<Vec<gyges_chain::SubtreeRoot>, ChainError>> {
         Box::pin(async move { Ok(Vec::new()) })
+    }
+
+    fn node_bounds(&self) -> BoxFuture<'_, Result<NodeBounds, ChainError>> {
+        Box::pin(async move { Ok(self.bounds()) })
+    }
+
+    fn status(&self) -> NodeStatus {
+        NodeStatus {
+            connected: true,
+            bounds: Some(self.bounds()),
+            pruned: self.retained_from > 0,
+            last_error: String::new(),
+            last_polled: Some(SystemTime::now()),
+            warning: String::new(),
+        }
+    }
+
+    fn block_hash(&self, height: BlockHeight) -> BoxFuture<'_, Result<[u8; 32], ChainError>> {
+        Box::pin(async move {
+            if u32::from(height) > self.tip {
+                return Err(ChainError::BlockUnavailable { height });
+            }
+            Ok(Self::hash_of(u32::from(height)))
+        })
+    }
+
+    fn compact_blocks(
+        &self,
+        range: Range<BlockHeight>,
+    ) -> BoxFuture<'_, Result<Vec<CompactBlock>, ChainError>> {
+        Box::pin(async move {
+            let mut out = Vec::new();
+            for h in u32::from(range.start)..u32::from(range.end) {
+                if h < self.retained_from || h > self.tip {
+                    return Err(ChainError::BlockUnavailable {
+                        height: BlockHeight::from_u32(h),
+                    });
+                }
+                out.push(CompactBlock {
+                    height: u64::from(h),
+                    hash: Self::hash_of(h).to_vec(),
+                    prev_hash: Self::hash_of(h.wrapping_sub(1)).to_vec(),
+                    ..Default::default()
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    fn transaction_status(&self, _txid: [u8; 32]) -> BoxFuture<'_, Result<TxStatus, ChainError>> {
+        Box::pin(async move { Ok(TxStatus::Unknown) })
+    }
+
+    fn send_raw_transaction(&self, _raw: Vec<u8>) -> BoxFuture<'_, Result<(), ChainError>> {
+        Box::pin(async move {
+            Err(ChainError::Rejected(
+                "the fixed test chain accepts no transactions".into(),
+            ))
+        })
+    }
+
+    fn chain_state(&self, height: BlockHeight) -> BoxFuture<'_, Result<ChainState, ChainError>> {
+        Box::pin(async move {
+            if u32::from(height) < self.retained_from {
+                return Err(ChainError::TreeStateUnavailable {
+                    height,
+                    retained_from: BlockHeight::from_u32(self.retained_from),
+                });
+            }
+            Ok(ChainState::empty(
+                height,
+                zcash_primitives::block::BlockHash([0xbb; 32]),
+            ))
+        })
+    }
+}
+
+impl gyges_chain::LocalNodeBackend for FixedChain {
+    fn mempool_txids(&self) -> BoxFuture<'_, Result<Vec<[u8; 32]>, ChainError>> {
+        Box::pin(async move { Ok(Vec::new()) })
+    }
+
+    fn fetch_transaction(
+        &self,
+        _txid: [u8; 32],
+    ) -> BoxFuture<'_, Result<Option<Vec<u8>>, ChainError>> {
+        Box::pin(async move { Ok(None) })
     }
 }
 
@@ -737,7 +868,7 @@ mod tests {
         }
         assert_eq!(ironwood, chain.notes_per_recipient as usize);
         assert_eq!(transparent, chain.transparent_per_recipient as usize);
-        let view = crate::sync::WalletView::read(&mut wallet, Some(chain.tip())).unwrap();
+        let view = crate::sync::WalletView::update_and_read(&mut wallet, chain.tip()).unwrap();
         assert_eq!(view.scanned_tip(), chain.tip());
     }
 
@@ -765,7 +896,7 @@ mod tests {
         );
         crate::sync::scan_range(&params, &cache, &mut writer, &range, chain.state(0.into()))
             .unwrap();
-        crate::sync::WalletView::read(&mut writer, Some(chain.tip())).unwrap();
+        crate::sync::WalletView::update_and_read(&mut writer, chain.tip()).unwrap();
 
         // The writer's lock is still held here.
         let notes = entry

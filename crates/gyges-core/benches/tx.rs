@@ -53,7 +53,7 @@ fn funded(key: &TestKey, chain: &SyntheticChain, cache: &BlockDb) -> Funded {
             chain.state(BlockHeight::from_u32(0)),
         )
         .unwrap();
-        WalletView::read(&mut w, Some(chain.tip())).unwrap();
+        WalletView::update_and_read(&mut w, chain.tip()).unwrap();
     }
     Funded { _dir: dir, entry }
 }
@@ -69,13 +69,15 @@ fn propose(entry: &KeyEntry) -> tx::SendProposal {
     tx::propose_send(
         &mut w,
         &params,
-        account,
-        &[Pool::Ironwood],
-        &to(),
-        AmountSpec::Zatoshis(Zatoshis::const_from_u64(150_000)),
-        None,
-        1,
-        &InputOptions::default(),
+        &tx::SendRequest {
+            account,
+            spend_pools: &[Pool::Ironwood],
+            to: &to(),
+            amount: AmountSpec::Zatoshis(Zatoshis::const_from_u64(150_000)),
+            memo: None,
+            min_confirmations: 1,
+            inputs: &InputOptions::default(),
+        },
     )
     .expect("a proposal")
 }

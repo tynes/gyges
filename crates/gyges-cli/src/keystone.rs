@@ -20,17 +20,18 @@ use std::time::Duration;
 
 use anyhow::anyhow;
 use gyges_proto::v1::{
-    CompleteKeystoneSignRequest, CompleteKeystoneSignResponse, ErrorReason, GygesError,
-    SignatureKind, SignatureRequired, complete_keystone_sign_response,
+    CompleteKeystoneSignResponse, ErrorReason, GygesError, SignatureKind, SignatureRequired,
+    complete_keystone_sign_response,
 };
-use gyges_qr::{Animation, Assembler, DEFAULT_FPS, DEFAULT_FRAGMENT_LEN, Frames};
+use gyges_qr::{Animation, DEFAULT_FPS, DEFAULT_FRAGMENT_LEN, Frames};
 
-use crate::client::Ctx;
+use crate::client::{Conn, Ctx};
+use crate::display::keystone_protocol_name;
 use crate::exit::CliError;
-
-/// How many answers a terminal user may try before the command gives up
-/// (the session stays open for `pczt qr-import --session`).
-const ANSWER_ATTEMPTS: u32 = 3;
+use crate::send_flow::{
+    FeedOutcome, KEYSTONE_ATTEMPTS, KeystoneAttempt, UrAnswerCollector, left_open_hint,
+    try_complete_keystone,
+};
 
 /// The UR type of the request for `kind`, and of the answer it expects.
 pub(crate) fn ur_types(kind: SignatureKind) -> Result<(&'static str, &'static str), CliError> {
@@ -124,84 +125,44 @@ async fn wait_for_enter(prompt: &str) -> Result<(), CliError> {
 /// is exit 6.
 pub(crate) fn assemble<'a>(
     lines: impl IntoIterator<Item = &'a str>,
-    answer: &str,
+    answer: &'static str,
 ) -> Result<Vec<u8>, CliError> {
-    let mut asm = Assembler::new();
+    let mut collector = UrAnswerCollector::new(answer);
     for line in lines {
-        for frame in line.split_whitespace() {
-            asm.receive(frame)
-                .map_err(|e| CliError::invalid(format!("not the device's answer: {e}")))?;
-        }
+        collector.receive_strict(line).map_err(CliError::invalid)?;
     }
-    finish(&asm, answer).map_err(CliError::invalid)
-}
-
-fn finish(asm: &Assembler, answer: &str) -> Result<Vec<u8>, String> {
-    match asm.ur_type() {
-        None => return Err(format!("no ur:{answer} frame given")),
-        Some(t) if t != answer => {
-            return Err(format!(
-                "expected the device's ur:{answer} answer, got ur:{t} (is that the request?)"
-            ));
-        }
-        Some(_) => {}
-    }
-    if !asm.is_complete() {
-        let (resolved, total) = asm.progress();
-        return Err(format!(
-            "the answer is incomplete ({resolved} of {total} fragments); pass every frame"
-        ));
-    }
-    asm.message()
-        .map_err(|e| e.to_string())?
-        .map(|(_, cbor)| cbor)
-        .ok_or_else(|| "the answer is incomplete".to_string())
+    collector.finish().map_err(CliError::invalid)
 }
 
 /// Read the answer's frames from the terminal, one per line, until they
 /// reassemble.
-fn read_answer(answer: &str) -> Result<Vec<u8>, CliError> {
+fn read_answer(answer: &'static str) -> Result<Vec<u8>, CliError> {
     eprintln!(
         "Scan the device's answer (a phone's QR reader gives the ur:{answer} frames as text) and \
          paste them here, one per line:"
     );
-    let mut asm = Assembler::new();
+    let mut collector = UrAnswerCollector::new(answer);
     let stdin = std::io::stdin();
     let mut lines = stdin.lock().lines();
     loop {
         let Some(line) = lines.next() else {
             return Err(CliError::Cancelled);
         };
-        for frame in line?.split_whitespace() {
-            if let Err(e) = asm.receive(frame) {
-                eprintln!("  ignored: {e}");
+        match collector.feed_lenient(&line?, |e| eprintln!("  ignored: {e}")) {
+            FeedOutcome::Complete(cbor) => return Ok(cbor),
+            FeedOutcome::WrongType { got, expected } => {
+                return Err(CliError::invalid(format!(
+                    "expected the device's ur:{expected} answer, got ur:{got} (is that the request?)"
+                )));
+            }
+            FeedOutcome::Error(e) => return Err(CliError::invalid(e)),
+            FeedOutcome::NeedMore { resolved, total } => {
+                if total > 0 {
+                    eprintln!("  {resolved} of {total} fragments; keep pasting");
+                }
             }
         }
-        if asm.is_complete() {
-            return finish(&asm, answer).map_err(CliError::invalid);
-        }
-        let (resolved, total) = asm.progress();
-        if total > 0 {
-            eprintln!("  {resolved} of {total} fragments; keep pasting");
-        }
     }
-}
-
-/// `CompleteKeystoneSign` on a connection of its own.
-pub(crate) async fn complete(
-    ctx: &Ctx,
-    session_id: &str,
-    payload: Vec<u8>,
-) -> Result<CompleteKeystoneSignResponse, CliError> {
-    let mut conn = ctx.connect().await?;
-    Ok(conn
-        .client
-        .complete_keystone_sign(CompleteKeystoneSignRequest {
-            session_id: session_id.to_string(),
-            payload,
-        })
-        .await?
-        .into_inner())
 }
 
 /// The txids a completion broadcast.
@@ -218,9 +179,8 @@ fn left_open(key: &str, session_id: &str, how: &str) -> CliError {
         GygesError::new(
             ErrorReason::SignatureRequired,
             format!(
-                "a Keystone signature is required: {how}, then complete it with \
-                 `gyges pczt qr-import --session {session_id}` (frames again: \
-                 `gyges pczt qr-export --session {session_id}`)"
+                "a Keystone signature is required: {how}, then {}",
+                left_open_hint(session_id)
             ),
         )
         .with_key(key)
@@ -233,6 +193,7 @@ fn left_open(key: &str, session_id: &str, how: &str) -> CliError {
 /// `Signed` and `Broadcast` events.
 pub(crate) async fn satisfy(
     ctx: &Ctx,
+    conn: &mut Conn,
     key: &str,
     req: &SignatureRequired,
     qr_out: Option<&Path>,
@@ -241,10 +202,7 @@ pub(crate) async fn satisfy(
     let (_, answer) = ur_types(kind)?;
     let frames = frames(kind, &req.payload)?;
     let session_id = req.session_id.as_str();
-    let protocol = match kind {
-        SignatureKind::KeystoneBatch => "batch",
-        _ => "single-PCZT",
-    };
+    let protocol = keystone_protocol_name(kind);
 
     if let Some(path) = qr_out {
         let lines = frame_lines(frames)?;
@@ -269,11 +227,11 @@ pub(crate) async fn satisfy(
         ));
     }
 
-    eprintln!(
+    ctx.note(format_args!(
         "Sign on the Keystone ({protocol} protocol, {} frame(s)): scan the QR code below with the \
          device, check that it shows the recipients and amounts above, approve, then press Enter.",
         frames.fragment_count()
-    );
+    ));
     if let Err(e) = animate_until_enter(frames, DEFAULT_FPS).await {
         return Err(match e {
             CliError::Cancelled => left_open(key, session_id, "the request was not scanned"),
@@ -282,7 +240,7 @@ pub(crate) async fn satisfy(
     }
     let mut last = None;
     let mut use_camera = camera_wanted();
-    for attempt in 1..=ANSWER_ATTEMPTS {
+    for attempt in 1..=KEYSTONE_ATTEMPTS {
         let scanned = if use_camera {
             match scan(None, answer, &req.payload, INLINE_SCAN_TIMEOUT).await {
                 Ok(c) => Some(c),
@@ -310,28 +268,28 @@ pub(crate) async fn satisfy(
                 continue;
             }
         };
-        match complete(ctx, session_id, cbor).await {
-            Ok(_) => return Ok(()),
-            Err(CliError::Daemon(e))
-                if e.reason() == ErrorReason::HardwareSigner && attempt < ANSWER_ATTEMPTS =>
-            {
-                eprintln!(
-                    "the daemon refused the answer: {}; scan the device again",
-                    e.detail
-                );
-                last = Some(CliError::Daemon(e));
-                if use_camera {
-                    // The device most likely still shows the refused
-                    // answer; scan only once the user has redone it.
-                    if wait_for_enter("Redo it on the device, then press Enter to scan again.")
+        match try_complete_keystone(
+            &mut conn.client,
+            session_id,
+            cbor,
+            attempt,
+            KEYSTONE_ATTEMPTS,
+        )
+        .await
+        {
+            KeystoneAttempt::Completed => return Ok(()),
+            KeystoneAttempt::Refused { detail, error } => {
+                eprintln!("the daemon refused the answer: {detail}; scan the device again");
+                last = Some(error);
+                if use_camera
+                    && wait_for_enter("Redo it on the device, then press Enter to scan again.")
                         .await
                         .is_err()
-                    {
-                        return Err(left_open(key, session_id, "no answer was accepted"));
-                    }
+                {
+                    return Err(left_open(key, session_id, "no answer was accepted"));
                 }
             }
-            Err(e) => return Err(e),
+            KeystoneAttempt::Failed(e) => return Err(e),
         }
     }
     Err(last.unwrap_or_else(|| left_open(key, session_id, "no answer was accepted")))
@@ -342,14 +300,73 @@ const INLINE_SCAN_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The camera is tried when this build has one and `GYGES_NO_CAMERA` is
 /// unset.
-fn camera_wanted() -> bool {
+pub(crate) fn camera_wanted() -> bool {
     cfg!(feature = "camera") && std::env::var_os("GYGES_NO_CAMERA").is_none()
+}
+
+/// Outcome of a blocking camera scan shared by the CLI and the TUI.
+#[derive(Debug)]
+pub(crate) enum ScanError {
+    #[cfg_attr(not(feature = "camera"), allow(dead_code))]
+    Stopped,
+    Other(String),
+}
+
+/// Blocking camera scan shared by the CLI and the TUI; honors `GYGES_NO_CAMERA`.
+pub(crate) fn scan_with_progress(
+    index: Option<u32>,
+    answer: &'static str,
+    request: Vec<u8>,
+    timeout: Duration,
+    stop: &AtomicBool,
+    on_opened: impl FnOnce(&str),
+    mut on_progress: impl FnMut((usize, usize)),
+) -> Result<Vec<u8>, ScanError> {
+    if std::env::var_os("GYGES_NO_CAMERA").is_some() {
+        return Err(ScanError::Other(
+            "camera disabled by GYGES_NO_CAMERA".to_string(),
+        ));
+    }
+    #[cfg(feature = "camera")]
+    {
+        let mut camera =
+            gyges_qr::camera::Camera::open(index).map_err(|e| ScanError::Other(e.to_string()))?;
+        on_opened(camera.name());
+        gyges_qr::scan_answer(
+            &mut camera,
+            answer,
+            Some(request),
+            timeout,
+            || stop.load(Ordering::Relaxed),
+            |p| on_progress(p.fragments),
+        )
+        .map_err(|e| match e {
+            gyges_qr::ScanEnd::Stopped => ScanError::Stopped,
+            other => ScanError::Other(other.to_string()),
+        })
+    }
+    #[cfg(not(feature = "camera"))]
+    {
+        let _ = (
+            index,
+            answer,
+            request,
+            timeout,
+            stop,
+            on_opened,
+            &mut on_progress,
+        );
+        Err(ScanError::Other(
+            "this gyges was built without the camera; rebuild with `--features camera`, or use \
+             `gyges pczt qr-import`"
+                .to_string(),
+        ))
+    }
 }
 
 /// Read the device's `answer`-type reply with camera `index` (the first
 /// when `None`), showing progress on stderr; Ctrl-C stops the scan. `request`
 /// is what the device was shown, so the camera catching it is ignored.
-#[cfg(feature = "camera")]
 pub(crate) async fn scan(
     index: Option<u32>,
     answer: &'static str,
@@ -365,48 +382,33 @@ pub(crate) async fn scan(
     });
     let request = request.to_vec();
     let outcome = tokio::task::spawn_blocking(move || {
-        let mut camera = gyges_qr::camera::Camera::open(index).map_err(|e| anyhow!("{e}"))?;
-        eprintln!(
-            "Point {} at the Keystone's answer (Ctrl-C to stop; GYGES_NO_CAMERA=1 skips the camera).",
-            camera.name()
-        );
         let mut shown = (0, 0);
-        let got = gyges_qr::scan_answer(
-            &mut camera,
+        scan_with_progress(
+            index,
             answer,
-            Some(request),
+            request,
             timeout,
-            || stop.load(Ordering::Relaxed),
-            |p| {
-                if p.fragments != shown && p.fragments.1 > 0 {
-                    shown = p.fragments;
-                    eprintln!("  {} of {} fragments", p.fragments.0, p.fragments.1);
+            &stop,
+            |name| {
+                eprintln!(
+                    "Point {name} at the Keystone's answer (Ctrl-C to stop; GYGES_NO_CAMERA=1 skips the camera)."
+                );
+            },
+            |fragments| {
+                if fragments != shown && fragments.1 > 0 {
+                    shown = fragments;
+                    eprintln!("  {} of {} fragments", fragments.0, fragments.1);
                 }
             },
-        );
-        got.map_err(|e| match e {
-            gyges_qr::ScanEnd::Stopped => CliError::Cancelled,
-            other => anyhow!("{other}").into(),
+        )
+        .map_err(|e| match e {
+            ScanError::Stopped => CliError::Cancelled,
+            ScanError::Other(msg) => anyhow!("{msg}").into(),
         })
     })
     .await;
     ctrl_c.abort();
     outcome.map_err(|e| CliError::Other(e.into()))?
-}
-
-/// This build has no camera (feature `camera`).
-#[cfg(not(feature = "camera"))]
-pub(crate) async fn scan(
-    _index: Option<u32>,
-    _answer: &'static str,
-    _request: &[u8],
-    _timeout: Duration,
-) -> Result<Vec<u8>, CliError> {
-    Err(anyhow!(
-        "this gyges was built without the camera; rebuild with `--features camera`, or use \
-         `gyges pczt qr-import`"
-    )
-    .into())
 }
 
 /// Whether the terminal can show an animation.

@@ -47,7 +47,7 @@ pub fn read_accounts_export<'a>(
 ) -> Result<Accounts, ExportError> {
     let mut asm = Assembler::new();
     for frame in frames {
-        if frame.to_ascii_lowercase().starts_with("uview") {
+        if frame.trim().to_ascii_lowercase().starts_with("uview") {
             return Err(ExportError::NoSeedFingerprint("a bare UFVK"));
         }
         asm.receive(frame).map_err(ExportError::BadFrame)?;
@@ -71,7 +71,8 @@ pub fn read_accounts_export<'a>(
     }
     match Payload::from_assembler(&asm) {
         Ok(Some(Payload::Accounts(accounts))) => Ok(accounts),
-        Ok(_) => Err(incomplete()),
+        Ok(Some(other)) => Err(ExportError::WrongType(other.ur_type().to_string())),
+        Ok(None) => Err(incomplete()),
         Err(e) => Err(ExportError::Undecodable(e)),
     }
 }

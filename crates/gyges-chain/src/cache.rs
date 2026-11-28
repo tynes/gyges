@@ -12,7 +12,6 @@
 //! the scheduler drop them once scanned (`cache.keep_historical = false`).
 
 use std::fmt;
-use std::ops::Deref;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -92,6 +91,12 @@ pub enum CacheError {
         "block cache is missing block {missing} inside the requested range starting at {start}"
     )]
     Gap { start: u32, missing: u32 },
+    #[error("block cache {path}: cached block {height} has a {len}-byte hash, expected 32", path = .path.display())]
+    CorruptHash {
+        path: PathBuf,
+        height: u32,
+        len: usize,
+    },
 }
 
 /// Read-only connections per file-backed cache: scans of several keys and
@@ -106,26 +111,16 @@ const READERS: usize = 4;
 /// and reads through the writer.
 pub struct BlockDb {
     path: PathBuf,
-    conn: Mutex<Connection>,
-    readers: Vec<Mutex<Option<Connection>>>,
-    next_reader: AtomicUsize,
+    pool: DbPool,
 }
 
-/// A connection to read through: one of the pool's, or the writer's.
-enum ReadConn<'a> {
-    Writer(MutexGuard<'a, Connection>),
-    Reader(MutexGuard<'a, Option<Connection>>),
-}
-
-impl Deref for ReadConn<'_> {
-    type Target = Connection;
-
-    fn deref(&self) -> &Connection {
-        match self {
-            ReadConn::Writer(c) => c,
-            ReadConn::Reader(c) => c.as_ref().expect("opened before use"),
-        }
-    }
+enum DbPool {
+    Memory(Mutex<Connection>),
+    File {
+        writer: Mutex<Connection>,
+        readers: Vec<Mutex<Option<Connection>>>,
+        next_reader: AtomicUsize,
+    },
 }
 
 impl fmt::Debug for BlockDb {
@@ -133,6 +128,8 @@ impl fmt::Debug for BlockDb {
         f.debug_struct("BlockDb").field("path", &self.path).finish()
     }
 }
+
+type ContiguousRawBlocks = (Vec<(u32, Vec<u8>)>, Option<u32>);
 
 impl BlockDb {
     /// Open or create the cache at `path` for `network` (the `Network`
@@ -142,8 +139,6 @@ impl BlockDb {
             path: path.to_path_buf(),
             source,
         })?;
-        // The daemon's umask makes this a no-op; tools without it still get
-        // a private file (docs/architecture.md Data model §1).
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -154,8 +149,15 @@ impl BlockDb {
                 },
             )?;
         }
-        let mut db = Self::new(path.to_path_buf(), conn, network)?;
-        db.readers = (0..READERS).map(|_| Mutex::new(None)).collect();
+        let db = Self {
+            path: path.to_path_buf(),
+            pool: DbPool::File {
+                writer: Mutex::new(conn),
+                readers: (0..READERS).map(|_| Mutex::new(None)).collect(),
+                next_reader: AtomicUsize::new(0),
+            },
+        };
+        db.init(network)?;
         Ok(db)
     }
 
@@ -166,15 +168,9 @@ impl BlockDb {
             path: path.clone(),
             source,
         })?;
-        Self::new(path, conn, network)
-    }
-
-    fn new(path: PathBuf, conn: Connection, network: &str) -> Result<Self, CacheError> {
         let db = Self {
             path,
-            conn: Mutex::new(conn),
-            readers: Vec::new(),
-            next_reader: AtomicUsize::new(0),
+            pool: DbPool::Memory(Mutex::new(conn)),
         };
         db.init(network)?;
         Ok(db)
@@ -188,7 +184,6 @@ impl BlockDb {
              PRAGMA busy_timeout = 5000;",
         )
         .map_err(|e| self.sqlite(e))?;
-        // The schema version is SQLite's `user_version`: 0 on a fresh file.
         let version: u32 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(|e| self.sqlite(e))?;
@@ -238,40 +233,54 @@ impl BlockDb {
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
-        // A poisoned lock is recovered: SQLite has its own transactions.
-        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+        let mutex = match &self.pool {
+            DbPool::Memory(m) | DbPool::File { writer: m, .. } => m,
+        };
+        mutex.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// A connection to read through: the first free one of the pool from a
-    /// rotating start (else wait for the start one), opened on first use;
-    /// the writer's for an in-memory cache.
-    fn reader(&self) -> Result<ReadConn<'_>, CacheError> {
-        if self.readers.is_empty() {
-            return Ok(ReadConn::Writer(self.lock()));
+    /// Run a read-only query against a pooled read-only connection (or the
+    /// writer connection for an in-memory DB).
+    fn with_reader<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, CacheError>,
+    ) -> Result<T, CacheError> {
+        match &self.pool {
+            DbPool::Memory(_) => {
+                let conn = self.lock();
+                f(&conn)
+            }
+            DbPool::File {
+                readers,
+                next_reader,
+                ..
+            } => {
+                let start = next_reader.fetch_add(1, Ordering::Relaxed);
+                let n = readers.len();
+                let mut slot = (0..n)
+                    .find_map(|i| readers[(start + i) % n].try_lock().ok())
+                    .unwrap_or_else(|| {
+                        readers[start % n].lock().unwrap_or_else(|e| e.into_inner())
+                    });
+                let conn = match slot.as_ref() {
+                    Some(c) => c,
+                    None => {
+                        use rusqlite::OpenFlags;
+                        let opened = Connection::open_with_flags(
+                            &self.path,
+                            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                        )
+                        .and_then(|c| {
+                            c.busy_timeout(std::time::Duration::from_secs(5))?;
+                            Ok(c)
+                        })
+                        .map_err(|e| self.sqlite(e))?;
+                        slot.insert(opened)
+                    }
+                };
+                f(conn)
+            }
         }
-        let start = self.next_reader.fetch_add(1, Ordering::Relaxed);
-        let n = self.readers.len();
-        let mut slot = (0..n)
-            .find_map(|i| self.readers[(start + i) % n].try_lock().ok())
-            .unwrap_or_else(|| {
-                self.readers[start % n]
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-            });
-        if slot.is_none() {
-            use rusqlite::OpenFlags;
-            let conn = Connection::open_with_flags(
-                &self.path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            .and_then(|c| {
-                c.busy_timeout(std::time::Duration::from_secs(5))?;
-                Ok(c)
-            })
-            .map_err(|e| self.sqlite(e))?;
-            *slot = Some(conn);
-        }
-        Ok(ReadConn::Reader(slot))
     }
 
     fn sqlite(&self, source: rusqlite::Error) -> CacheError {
@@ -316,28 +325,40 @@ impl BlockDb {
     /// The cached hash at `height` (internal byte order), for the per-tick
     /// reorg check against `getblockhash` (docs/architecture.md Sync §4.3).
     pub fn hash_at(&self, height: BlockHeight) -> Result<Option<[u8; 32]>, CacheError> {
-        let conn = self.reader()?;
-        let hash: Option<Vec<u8>> = conn
-            .query_row(
+        let hash: Option<Vec<u8>> = self.with_reader(|conn| {
+            conn.query_row(
                 "SELECT hash FROM compact_blocks WHERE height = ?1",
                 params![u32::from(height)],
                 |r| r.get(0),
             )
             .optional()
-            .map_err(|e| self.sqlite(e))?;
-        Ok(hash.map(|h| crate::compact::to_array(&h)))
+            .map_err(|e| self.sqlite(e))
+        })?;
+        match hash {
+            None => Ok(None),
+            Some(h) => {
+                let len = h.len();
+                <[u8; 32]>::try_from(h.as_slice())
+                    .map(Some)
+                    .map_err(|_| CacheError::CorruptHash {
+                        path: self.path.clone(),
+                        height: u32::from(height),
+                        len,
+                    })
+            }
+        }
     }
 
     /// Lowest and highest cached heights, `None` when empty.
     pub fn bounds(&self) -> Result<Option<(BlockHeight, BlockHeight)>, CacheError> {
-        let conn = self.reader()?;
-        let (lo, hi): (Option<u32>, Option<u32>) = conn
-            .query_row(
+        let (lo, hi): (Option<u32>, Option<u32>) = self.with_reader(|conn| {
+            conn.query_row(
                 "SELECT MIN(height), MAX(height) FROM compact_blocks",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .map_err(|e| self.sqlite(e))?;
+            .map_err(|e| self.sqlite(e))
+        })?;
         Ok(lo
             .zip(hi)
             .map(|(lo, hi)| (BlockHeight::from_u32(lo), BlockHeight::from_u32(hi))))
@@ -345,9 +366,10 @@ impl BlockDb {
 
     /// Number of cached blocks.
     pub fn len(&self) -> Result<u64, CacheError> {
-        let conn = self.reader()?;
-        conn.query_row("SELECT COUNT(*) FROM compact_blocks", [], |r| r.get(0))
-            .map_err(|e| self.sqlite(e))
+        self.with_reader(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM compact_blocks", [], |r| r.get(0))
+                .map_err(|e| self.sqlite(e))
+        })
     }
 
     pub fn is_empty(&self) -> Result<bool, CacheError> {
@@ -386,13 +408,14 @@ impl BlockDb {
     /// them again before the file grows, so counting them would leave the
     /// cache over its bound for good once it had been over it once.
     pub fn size_bytes(&self) -> Result<u64, CacheError> {
-        let conn = self.reader()?;
-        let pragma = |name: &str| -> Result<u64, CacheError> {
-            conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))
-                .map_err(|e| self.sqlite(e))
-        };
-        let in_use = pragma("page_count")?.saturating_sub(pragma("freelist_count")?);
-        Ok(in_use * pragma("page_size")?)
+        self.with_reader(|conn| {
+            let pragma = |name: &str| -> Result<u64, CacheError> {
+                conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))
+                    .map_err(|e| self.sqlite(e))
+            };
+            let in_use = pragma("page_count")?.saturating_sub(pragma("freelist_count")?);
+            Ok(in_use * pragma("page_size")?)
+        })
     }
 
     /// `PRAGMA wal_checkpoint(TRUNCATE)`, run on daemon stop (docs/architecture.md Sync §8).
@@ -402,17 +425,15 @@ impl BlockDb {
             .map_err(|e| self.sqlite(e))
     }
 
-    /// Decoded blocks in `[from, from + limit)` order, stopping at the first
-    /// missing height. `from = None` starts at the lowest cached block.
-    fn contiguous_from(
+    /// Raw `(height, encoded_block)` rows in `[from, from + limit)` order,
+    /// stopping at the first missing height and returning the next height seen
+    /// after the gap (if any) from the same read transaction.
+    fn contiguous_raw_from(
         &self,
         from: Option<BlockHeight>,
         limit: Option<usize>,
-    ) -> Result<Vec<CompactBlock>, CacheError> {
-        // Read the rows, release the connection, then decode: decoding a
-        // scan batch takes far longer than reading it.
-        let rows: Vec<(u32, Vec<u8>)> = {
-            let conn = self.reader()?;
+    ) -> Result<ContiguousRawBlocks, CacheError> {
+        self.with_reader(|conn| {
             let start = match from {
                 Some(h) => Some(u32::from(h)),
                 None => conn
@@ -420,7 +441,7 @@ impl BlockDb {
                     .map_err(|e| self.sqlite(e))?,
             };
             let Some(start) = start else {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), None));
             };
             let limit = limit.map_or(i64::MAX, |l| i64::try_from(l).unwrap_or(i64::MAX));
             let mut stmt = conn
@@ -430,6 +451,7 @@ impl BlockDb {
                 .map_err(|e| self.sqlite(e))?;
             let mut rows = Vec::new();
             let mut expected = start;
+            let mut next_after_gap = None;
             for row in stmt
                 .query_map(params![start, limit], |r| {
                     Ok((r.get::<_, u32>(0)?, r.get::<_, Vec<u8>>(1)?))
@@ -438,13 +460,17 @@ impl BlockDb {
             {
                 let (height, data) = row.map_err(|e| self.sqlite(e))?;
                 if height != expected {
+                    next_after_gap = Some(height);
                     break;
                 }
                 rows.push((height, data));
                 expected = height.wrapping_add(1);
             }
-            rows
-        };
+            Ok((rows, next_after_gap))
+        })
+    }
+
+    fn decode_rows(&self, rows: Vec<(u32, Vec<u8>)>) -> Result<Vec<CompactBlock>, CacheError> {
         rows.into_iter()
             .map(|(height, data)| {
                 CompactBlock::decode(&data[..]).map_err(|source| CacheError::Decode {
@@ -454,6 +480,15 @@ impl BlockDb {
                 })
             })
             .collect()
+    }
+
+    fn contiguous_from(
+        &self,
+        from_height: Option<BlockHeight>,
+        limit: Option<usize>,
+    ) -> Result<Vec<CompactBlock>, CacheError> {
+        let (rows, _) = self.contiguous_raw_from(from_height, limit)?;
+        self.decode_rows(rows)
     }
 }
 
@@ -482,18 +517,18 @@ impl BlockSource for BlockDb {
 #[async_trait]
 impl BlockCache for BlockDb {
     fn get_tip_height(&self, range: Option<&ScanRange>) -> Result<Option<BlockHeight>, CacheError> {
-        let conn = self.reader()?;
         let (lo, hi) = range.map_or((0, i64::MAX), |range| {
             let Range { start, end } = range.block_range();
             (i64::from(u32::from(*start)), i64::from(u32::from(*end)))
         });
-        let max: Option<u32> = conn
-            .query_row(
+        let max: Option<u32> = self.with_reader(|conn| {
+            conn.query_row(
                 "SELECT MAX(height) FROM compact_blocks WHERE height >= ?1 AND height < ?2",
                 params![lo, hi],
                 |r| r.get(0),
             )
-            .map_err(|e| self.sqlite(e))?;
+            .map_err(|e| self.sqlite(e))
+        })?;
         Ok(max.map(BlockHeight::from_u32))
     }
 
@@ -505,26 +540,17 @@ impl BlockCache for BlockDb {
             return Ok(Vec::new());
         }
         let wanted = usize::try_from(u32::from(end) - u32::from(start)).unwrap_or(usize::MAX);
-        let blocks = self.contiguous_from(Some(start), Some(wanted))?;
-        if !blocks.is_empty() && blocks.len() < wanted {
-            // Something exists after the gap? Then it is a hole, not the end.
-            let next_missing = u32::from(start) + blocks.len() as u32;
-            let conn = self.reader()?;
-            let later: Option<u32> = conn
-                .query_row(
-                    "SELECT MIN(height) FROM compact_blocks WHERE height > ?1 AND height < ?2",
-                    params![next_missing, u32::from(end)],
-                    |r| r.get(0),
-                )
-                .map_err(|e| self.sqlite(e))?;
-            if later.is_some() {
-                return Err(CacheError::Gap {
-                    start: u32::from(start),
-                    missing: next_missing,
-                });
-            }
+        let (rows, next_after_gap) = self.contiguous_raw_from(Some(start), Some(wanted))?;
+        if !rows.is_empty()
+            && rows.len() < wanted
+            && next_after_gap.is_some_and(|h| h < u32::from(end))
+        {
+            return Err(CacheError::Gap {
+                start: u32::from(start),
+                missing: u32::from(start) + rows.len() as u32,
+            });
         }
-        Ok(blocks)
+        self.decode_rows(rows)
     }
 
     async fn insert(&self, compact_blocks: Vec<CompactBlock>) -> Result<(), CacheError> {
@@ -579,15 +605,14 @@ mod tests {
     fn file_backed_reads_see_committed_writes() {
         let dir = tempfile::tempdir().unwrap();
         let db = BlockDb::open(&dir.path().join("blocks.sqlite"), "regtest").unwrap();
-        assert_eq!(db.readers.len(), READERS);
+        assert!(matches!(&db.pool, DbPool::File { readers, .. } if readers.len() == READERS));
         db.insert_from(Source::Node, &(1..=5).map(block).collect::<Vec<_>>())
             .unwrap();
-        let held = db.reader().unwrap();
+        let bounds = db.with_reader(|_| db.bounds()).unwrap();
         assert_eq!(
-            db.bounds().unwrap(),
+            bounds,
             Some((BlockHeight::from_u32(1), BlockHeight::from_u32(5)))
         );
-        drop(held);
         std::thread::scope(|s| {
             for _ in 0..8 {
                 s.spawn(|| {

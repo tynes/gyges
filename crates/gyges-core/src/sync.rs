@@ -47,6 +47,7 @@ pub enum StallReason {
     /// untrusted; cleared only by configuring another endpoint. The
     /// endpoint and the failed check are in `KeyProgress.detail` and
     /// `GetInfo.fallback`.
+    #[serde(rename = "fallback-untrusted")]
     UntrustedBackfill,
     /// The fallback endpoint could not serve the backfill (unreachable,
     /// behind, or missing a block); retried every tick.
@@ -210,13 +211,8 @@ pub struct WalletView {
 }
 
 impl WalletView {
-    /// Tell the wallet the node's tip (when known) and read back its scan
-    /// position and queue. `update_chain_tip` is what lets upstream
-    /// prioritise the ranges (docs/architecture.md Sync §4.1 step 1).
-    pub fn read(wallet: &mut Wallet, chain_tip: Option<BlockHeight>) -> Result<Self, SyncError> {
-        if let Some(tip) = chain_tip {
-            wallet.update_chain_tip(tip).map_err(wallet_err)?;
-        }
+    /// Read the wallet's scan position and queue without mutating the database.
+    pub fn read(wallet: &Wallet) -> Result<Self, SyncError> {
         let birthday = wallet
             .get_wallet_birthday()
             .map_err(wallet_err)?
@@ -231,6 +227,14 @@ impl WalletView {
             fully_scanned,
             ranges,
         })
+    }
+
+    /// Tell the wallet the node's tip and read back its scan position and
+    /// queue (`update_chain_tip` lets upstream prioritise the ranges,
+    /// docs/architecture.md Sync §4.1 step 1).
+    pub fn update_and_read(wallet: &mut Wallet, chain_tip: BlockHeight) -> Result<Self, SyncError> {
+        wallet.update_chain_tip(chain_tip).map_err(wallet_err)?;
+        Self::read(wallet)
     }
 
     /// The highest block every earlier block of which is scanned, or the

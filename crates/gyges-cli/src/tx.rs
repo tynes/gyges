@@ -17,20 +17,23 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::anyhow;
-use clap::{Args, Subcommand, ValueEnum};
+use clap::{Args, Subcommand};
 use gyges_proto::v1::{
-    AbortSigningSessionRequest, AbortTexTransferRequest, ErrorReason, GygesError,
-    ListSigningSessionsRequest, Pool, Proposal, ResumeTexTransferRequest, SendEvent,
-    SendTransactionRequest, SessionStatus, ShieldFundsRequest, SignatureKind, SignatureRequired,
-    SigningSession, SpendOptions, TexQueueEntry, TexState, UnlockKeyRequest, UnlockScope,
+    AbortSigningSessionRequest, AbortTexTransferRequest, ErrorReason, GygesError, Pool, Proposal,
+    ResumeTexTransferRequest, SendEvent, SendTransactionRequest, SessionStatus, ShieldFundsRequest,
+    SignatureKind, SignatureRequired, SigningSession, SpendOptions, TexQueueEntry, TexState,
     send_event,
 };
 
 use crate::amount::{MemoArg, ParsedAmount, format_zec, parse_amount, parse_memo, parse_zatoshis};
-use crate::balance::pool_name;
 use crate::client::{Conn, Ctx};
+use crate::display::{OutputPoolArg, PoolArg, pool_name, tex_state_name};
 use crate::exit::CliError;
-use crate::output::{format_unix, to_json};
+use crate::output::format_unix;
+use crate::send_flow::{
+    PASSPHRASE_ATTEMPTS, SendOrShield, UnlockAttempt, extract_proposal, open_stream,
+    try_unlock_session,
+};
 
 #[derive(Debug, Subcommand)]
 pub enum TxCmd {
@@ -81,7 +84,7 @@ pub struct SpendArgs {
     pub pool: Option<OutputPoolArg>,
     /// Fund the send only from these pools (comma-separated: ironwood,orchard,sapling,transparent). Default: every pool the key spends from.
     #[arg(long, value_name = "LIST", value_delimiter = ',')]
-    pub from_pool: Vec<InputPoolArg>,
+    pub from_pool: Vec<PoolArg>,
     /// Also spend a few extra notes of the funding pool when that changes neither the fee nor the transaction's shape.
     #[arg(long)]
     pub consolidate: bool,
@@ -91,44 +94,6 @@ pub struct SpendArgs {
     /// With --input: spend those first, and others too if they do not cover the payment.
     #[arg(long, requires = "inputs")]
     pub allow_extra_inputs: bool,
-}
-
-/// A pool a send can draw inputs from (old Orchard notes are still spendable).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub enum InputPoolArg {
-    Ironwood,
-    Orchard,
-    Sapling,
-    Transparent,
-}
-
-impl InputPoolArg {
-    pub fn to_proto(self) -> Pool {
-        match self {
-            InputPoolArg::Ironwood => Pool::Ironwood,
-            InputPoolArg::Orchard => Pool::Orchard,
-            InputPoolArg::Sapling => Pool::Sapling,
-            InputPoolArg::Transparent => Pool::Transparent,
-        }
-    }
-}
-
-/// A pool a new output can go to (no Orchard: its turnstile forbids new value since NU6.3).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub enum OutputPoolArg {
-    Ironwood,
-    Sapling,
-    Transparent,
-}
-
-impl OutputPoolArg {
-    pub fn to_proto(self) -> Pool {
-        match self {
-            OutputPoolArg::Ironwood => Pool::Ironwood,
-            OutputPoolArg::Sapling => Pool::Sapling,
-            OutputPoolArg::Transparent => Pool::Transparent,
-        }
-    }
 }
 
 impl SpendArgs {
@@ -193,15 +158,6 @@ pub async fn run(ctx: &Ctx, cmd: TxCmd) -> Result<(), CliError> {
     }
 }
 
-/// The key name shown in prompts: `key_id`, else the daemon's default.
-pub(crate) fn shown_key(key_id: &str, conn: &Conn) -> String {
-    if key_id.is_empty() {
-        conn.info.default_key.clone()
-    } else {
-        key_id.to_string()
-    }
-}
-
 async fn send(ctx: &Ctx, args: SendArgs) -> Result<(), CliError> {
     let request = |dry_run: bool| {
         SendOrShield::Send(SendTransactionRequest {
@@ -233,11 +189,6 @@ async fn shield(ctx: &Ctx, args: ShieldArgs) -> Result<(), CliError> {
     run_send(ctx, "Shield", args.dry_run, &args.flow, request).await
 }
 
-enum SendOrShield {
-    Send(SendTransactionRequest),
-    Shield(ShieldFundsRequest),
-}
-
 /// `tx send` / `tx shield`. The proposal is approved before anything is
 /// signed: when a confirmation is due, a dry run shows it first and the
 /// real request follows only on a yes (the daemon never waits on a
@@ -252,37 +203,20 @@ async fn run_send(
     let mut conn = ctx.connect().await?;
     let mut shown = false;
     if !dry_run && !flow.yes {
-        let proposal = proposal_of(open(&mut conn, request(true)).await?).await?;
+        let mut dry = open_stream(&mut conn.client, request(true)).await?;
+        let proposal = extract_proposal(&mut dry).await?;
         confirm(ctx, &proposal, verb)?;
         shown = true;
     }
-    let stream = open(&mut conn, request(dry_run)).await?;
-    let key = shown_key(&ctx.key, &conn);
+    let stream = open_stream(&mut conn.client, request(dry_run)).await?;
+    let key = conn.effective_key(&ctx.key).to_string();
     follow(ctx, &mut conn, &key, stream, shown, flow.qr_out.as_deref()).await
-}
-
-async fn open(conn: &mut Conn, req: SendOrShield) -> Result<tonic::Streaming<SendEvent>, CliError> {
-    let stream = match req {
-        SendOrShield::Send(r) => conn.client.send_transaction(r).await,
-        SendOrShield::Shield(r) => conn.client.shield_funds(r).await,
-    }?;
-    Ok(stream.into_inner())
-}
-
-/// The proposal a dry run's stream starts with.
-async fn proposal_of(mut stream: tonic::Streaming<SendEvent>) -> Result<Proposal, CliError> {
-    while let Some(ev) = stream.message().await? {
-        if let Some(send_event::Event::Proposed(p)) = ev.event {
-            return Ok(p);
-        }
-    }
-    Err(anyhow!("the daemon ended the dry run without a proposal").into())
 }
 
 /// Show the proposal and ask (`--yes` skips; no terminal is exit 4).
 fn confirm(ctx: &Ctx, proposal: &Proposal, verb: &str) -> Result<(), CliError> {
     if ctx.json {
-        println!("{}", to_json(proposal)?);
+        ctx.emit_json(proposal)?;
     } else {
         eprint!("{}", render_proposal(proposal));
     }
@@ -304,7 +238,7 @@ async fn follow(
 ) -> Result<(), CliError> {
     while let Some(ev) = Ctx::next_or_cancel(&mut stream).await? {
         if ctx.json {
-            println!("{}", to_json(&ev)?);
+            ctx.emit_json(&ev)?;
         }
         match ev.event {
             Some(send_event::Event::Proposed(p)) => {
@@ -322,7 +256,7 @@ async fn follow(
             Some(send_event::Event::Proving(_)) => ctx.note("proven"),
             Some(send_event::Event::SignatureRequired(req)) => match req.kind() {
                 SignatureKind::KeystoneBatch | SignatureKind::KeystoneSinglePczt => {
-                    crate::keystone::satisfy(ctx, key, &req, qr_out).await?;
+                    crate::keystone::satisfy(ctx, conn, key, &req, qr_out).await?;
                 }
                 _ => satisfy(ctx, conn, key, &req).await?,
             },
@@ -349,9 +283,6 @@ async fn follow(
     }
     Ok(())
 }
-
-/// How many wrong passphrases a terminal user may enter per session.
-const PASSPHRASE_ATTEMPTS: u32 = 3;
 
 /// Answer one `SignatureRequired` (shared with `pczt sign`).
 pub(crate) async fn satisfy(
@@ -384,12 +315,13 @@ pub(crate) async fn satisfy(
     } else {
         req.key_id.as_str()
     };
-    let attempts = if ctx.prompter.has_passphrase_source() || !ctx.prompter.interactive() {
+    let max_attempts = if ctx.prompter.has_passphrase_source() || !ctx.prompter.interactive() {
         1
     } else {
         PASSPHRASE_ATTEMPTS
     };
-    for attempt in 1..=attempts {
+    let mut attempt = 0;
+    loop {
         let passphrase = match ctx.prompter.passphrase(
             &format!("Enter passphrase to unlock key '{key_shown}'"),
             false,
@@ -398,7 +330,7 @@ pub(crate) async fn satisfy(
             Err(e) => {
                 // No terminal and no source (docs/interface.md CLI §1.2): nothing to
                 // resume, so the session is aborted.
-                abort_session(conn, &session_id).await;
+                conn.abort_session(&session_id).await;
                 return Err(match e {
                     CliError::Daemon(err) if err.reason() == ErrorReason::VaultLocked => {
                         CliError::Daemon(
@@ -416,42 +348,32 @@ pub(crate) async fn satisfy(
                 });
             }
         };
-        let result = conn
-            .client
-            .unlock_key(UnlockKeyRequest {
-                key_id: req.key_id.clone(),
-                passphrase: passphrase.to_string(),
-                ttl_secs: 0,
-                session_id: session_id.clone(),
-                scope: UnlockScope::Unspecified as i32,
-            })
-            .await;
-        drop(passphrase);
-        match result {
-            Ok(_) => return Ok(()),
-            Err(status) => {
-                let err = CliError::from_status(status);
-                let wrong = matches!(&err, CliError::Daemon(e) if e.reason() == ErrorReason::InvalidPassphrase);
-                if wrong && attempt < attempts {
-                    eprintln!("wrong passphrase");
-                    continue;
-                }
-                abort_session(conn, &session_id).await;
+        attempt += 1;
+        match try_unlock_session(
+            &mut conn.client,
+            &req.key_id,
+            &session_id,
+            passphrase,
+            attempt,
+            max_attempts,
+        )
+        .await
+        {
+            UnlockAttempt::Unlocked => return Ok(()),
+            UnlockAttempt::RateLimited(err) if max_attempts > 1 => {
+                attempt -= 1;
+                eprintln!("{}", err.message());
+            }
+            UnlockAttempt::RateLimited(err) => {
+                conn.abort_session(&session_id).await;
                 return Err(err);
             }
+            UnlockAttempt::WrongPassphrase { .. } => {
+                eprintln!("wrong passphrase");
+            }
+            UnlockAttempt::Failed(err) => return Err(err),
         }
     }
-    unreachable!("the loop returns")
-}
-
-/// Best-effort abort of a session the CLI cannot satisfy.
-async fn abort_session(conn: &mut Conn, session_id: &str) {
-    let _ = conn
-        .client
-        .abort_signing_session(AbortSigningSessionRequest {
-            session_id: session_id.to_string(),
-        })
-        .await;
 }
 
 /// docs/interface.md CLI §2.5: inputs per pool, outputs, the ZIP 317 fee per step,
@@ -513,18 +435,8 @@ pub fn render_steps(p: &Proposal) -> String {
 
 async fn sessions(ctx: &Ctx, args: SessionsArgs) -> Result<(), CliError> {
     let mut conn = ctx.connect().await?;
-    let resp = conn
-        .client
-        .list_signing_sessions(ListSigningSessionsRequest {
-            key_id: if args.all {
-                String::new()
-            } else {
-                ctx.key.clone()
-            },
-            include_finished: args.include_finished,
-        })
-        .await?
-        .into_inner();
+    let key_id = if args.all { "" } else { &ctx.key };
+    let resp = conn.list_sessions(key_id, args.include_finished).await?;
     ctx.print(&resp, || {
         format!(
             "{}{}",
@@ -532,21 +444,6 @@ async fn sessions(ctx: &Ctx, args: SessionsArgs) -> Result<(), CliError> {
             render_tex(&resp.tex_transfers)
         )
     })
-}
-
-pub fn tex_state_name(s: TexState) -> &'static str {
-    match s {
-        TexState::Built => "built",
-        TexState::Step1Broadcast => "step1_broadcast",
-        TexState::Step2Broadcast => "step2_broadcast",
-        TexState::Step1Mined => "step1_mined",
-        TexState::Step2Mined => "step2_mined",
-        TexState::Step2Failed => "step2_failed",
-        TexState::Expired => "expired",
-        TexState::Failed => "failed",
-        TexState::Aborted => "aborted",
-        TexState::Unspecified => "unknown",
-    }
 }
 
 /// docs/interface.md CLI §2.5: the ZIP 320 rows under the sessions.
@@ -611,7 +508,7 @@ const RESUME_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 async fn resume(ctx: &Ctx, txid: String) -> Result<(), CliError> {
     parse_txid_arg(&txid)?;
     let mut conn = ctx.connect().await?;
-    let key = shown_key(&ctx.key, &conn);
+    let key = conn.effective_key(&ctx.key).to_string();
     let request = || ResumeTexTransferRequest {
         key_id: ctx.key.clone(),
         step1_txid: txid.clone(),
@@ -649,14 +546,7 @@ async fn resume(ctx: &Ctx, txid: String) -> Result<(), CliError> {
     ctx.note("building a new step 2…");
     let deadline = tokio::time::Instant::now() + RESUME_WAIT;
     loop {
-        let sessions = conn
-            .client
-            .list_signing_sessions(ListSigningSessionsRequest {
-                key_id: ctx.key.clone(),
-                include_finished: true,
-            })
-            .await?
-            .into_inner();
+        let sessions = conn.list_sessions(&ctx.key, true).await?;
         if let Some(s) = sessions
             .sessions
             .iter()

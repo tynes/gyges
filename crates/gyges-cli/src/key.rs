@@ -13,13 +13,14 @@ use clap::{Args, Subcommand};
 use gyges_proto::v1::{
     ErrorReason, ExportSeedRequest, ExportUfvkRequest, GetInfoResponse, GygesError,
     ImportKeystoneRequest, InitKeyRequest, KeySummary, ListKeysRequest, LockKeyRequest, Network,
-    RestoreKeyRequest, SigningMode, UnlockKeyRequest, UnlockScope,
+    RestoreKeyRequest, SigningMode, UnlockScope,
 };
 use zeroize::Zeroizing;
 
 use crate::client::Ctx;
+use crate::display::{key_lock_summary, mode_name};
 use crate::exit::CliError;
-use crate::output::{format_unix, to_json};
+use crate::output::format_unix;
 
 #[derive(Debug, Subcommand)]
 pub enum KeyCmd {
@@ -183,13 +184,7 @@ pub fn render_list(keys: &[KeySummary]) -> String {
         "KEY", "MODE", "STATE", "BIRTHDAY", "SCANNED"
     );
     for k in keys {
-        let state = if k.locked {
-            "locked".to_string()
-        } else if k.unlock_expires_at > 0 {
-            format!("UNLOCKED until {}", format_unix(k.unlock_expires_at))
-        } else {
-            "UNLOCKED".to_string()
-        };
+        let state = key_lock_summary(k, true);
         let dash_if_signer = |v: u32| {
             if k.signing_mode() == SigningMode::SignerOnly {
                 "-".to_string()
@@ -209,16 +204,6 @@ pub fn render_list(keys: &[KeySummary]) -> String {
         );
     }
     s
-}
-
-pub fn mode_name(mode: SigningMode) -> &'static str {
-    match mode {
-        SigningMode::Unspecified => "unknown",
-        SigningMode::LocalSeed => "local-seed",
-        SigningMode::KeystoneQr => "keystone-qr",
-        SigningMode::WatchOnly => "watch-only",
-        SigningMode::SignerOnly => "signer-only",
-    }
 }
 
 /// `key init`: passphrase twice, `InitKey`, mnemonic shown once, three words
@@ -254,8 +239,7 @@ async fn init(ctx: &Ctx, args: InitArgs) -> Result<(), CliError> {
     let mnemonic = Zeroizing::new(resp.mnemonic.clone());
 
     if scripted {
-        println!("{}", to_json(&resp)?);
-        return Ok(());
+        return ctx.emit_json(&resp);
     }
 
     eprintln!();
@@ -293,11 +277,10 @@ async fn init(ctx: &Ctx, args: InitArgs) -> Result<(), CliError> {
         }
     }
     drop(mnemonic);
-    if !ctx.quiet {
+    ctx.report(&resp, || {
         eprintln!("key '{}' created; backup verified", resp.key_id);
         note_created(&resp.key_id, &[], args.set_default);
-    }
-    Ok(())
+    })
 }
 
 /// Three distinct word positions, ascending.
@@ -547,24 +530,23 @@ pub(crate) fn endpoint_notes(url: &str, use_tor: bool) -> Vec<String> {
 async fn unlock(ctx: &Ctx, args: UnlockArgs) -> Result<(), CliError> {
     let mut conn = ctx.connect().await?;
     let key_id = args.key.resolve(ctx);
-    let shown = crate::tx::shown_key(&key_id, &conn);
+    let shown = conn.effective_key(&key_id).to_string();
     let passphrase = ctx
         .prompter
         .passphrase(&format!("Enter passphrase to unlock key '{shown}'"), false)?;
+    let ttl_secs = args
+        .timeout
+        .map(|d| u32::try_from(d.as_secs()).unwrap_or(u32::MAX))
+        .unwrap_or(0);
     let resp = conn
-        .client
-        .unlock_key(UnlockKeyRequest {
-            key_id,
-            passphrase: passphrase.to_string(),
-            ttl_secs: args
-                .timeout
-                .map(|d| u32::try_from(d.as_secs()).unwrap_or(u32::MAX))
-                .unwrap_or(0),
-            session_id: String::new(),
-            scope: UnlockScope::Daemon as i32,
-        })
-        .await?
-        .into_inner();
+        .unlock_key(
+            &key_id,
+            passphrase.to_string(),
+            ttl_secs,
+            "",
+            UnlockScope::Daemon,
+        )
+        .await?;
     drop(passphrase);
     ctx.report(&resp, || {
         eprintln!(
@@ -624,7 +606,7 @@ async fn export_seed(ctx: &Ctx, args: KeyIdArg) -> Result<(), CliError> {
     }
     let mut conn = ctx.connect().await?;
     let key_id = args.resolve(ctx);
-    let shown = crate::tx::shown_key(&key_id, &conn);
+    let shown = conn.effective_key(&key_id).to_string();
     eprintln!(
         "This prints the 24 words that control every fund of key '{shown}'. Anyone who sees them can spend. Make sure nobody is watching your screen."
     );
@@ -633,9 +615,9 @@ async fn export_seed(ctx: &Ctx, args: KeyIdArg) -> Result<(), CliError> {
         return Err(CliError::Cancelled);
     }
     // Always a fresh passphrase, never from `--passphrase-fd` or a session.
-    let passphrase = Zeroizing::new(rpassword::prompt_password(format!(
-        "Enter passphrase for key '{shown}': "
-    ))?);
+    let passphrase = ctx
+        .prompter
+        .passphrase_prompt_only(&format!("Enter passphrase for key '{shown}'"))?;
     let resp = conn
         .client
         .export_seed(ExportSeedRequest {

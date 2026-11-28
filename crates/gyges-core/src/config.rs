@@ -360,20 +360,26 @@ pub fn template(network: Network) -> String {
 }
 
 impl Config {
-    /// Write [`template`] to `path` (0600) unless a file is already there.
-    /// Returns whether it wrote one.
+    /// Write [`template`] to `path` (0600, atomically) unless a file is already
+    /// there. Returns whether it wrote one.
     pub fn write_template(path: &Path, network: Network) -> std::io::Result<bool> {
-        use std::io::Write as _;
-        if path.exists() {
-            return Ok(false);
+        match crate::perms::write_private_new_atomic(path, template(network).as_bytes()) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e),
         }
-        crate::perms::create_private_file(path)?.write_all(template(network).as_bytes())?;
-        Ok(true)
     }
 
     /// Parse a TOML document.
     pub fn parse(text: &str) -> Result<Self, Box<toml::de::Error>> {
         toml::from_str(text).map_err(Box::new)
+    }
+
+    /// Load `path` and validate it against `directory`.
+    pub fn load_validated(path: &Path, directory: Network) -> Result<Self, ConfigError> {
+        let cfg = Self::load(path)?;
+        cfg.validate(directory)?;
+        Ok(cfg)
     }
 
     /// Load `path`; a missing file yields the defaults. The result is not yet
@@ -463,17 +469,26 @@ impl Config {
 /// `https://` anywhere; `.onion` hosts with any scheme; `http://` on regtest.
 fn fallback_url_allowed(url: &str, network: Network) -> bool {
     let lower = url.to_ascii_lowercase();
-    if lower.starts_with("https://") {
+    let Some((scheme, rest)) = lower.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return false;
+    }
+    if scheme == "https" {
         return true;
     }
-    let host = lower.split("://").nth(1).unwrap_or(&lower);
-    let host = host.split('/').next().unwrap_or("");
-    let host = host.rsplit('@').next().unwrap_or(host);
-    let host = host.split(':').next().unwrap_or(host);
-    if host.ends_with(".onion") {
+    if host.ends_with(".onion") && host.len() > ".onion".len() {
         return true;
     }
-    network == Network::Regtest && lower.starts_with("http://")
+    network == Network::Regtest && scheme == "http"
 }
 
 #[cfg(test)]

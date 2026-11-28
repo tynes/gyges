@@ -97,10 +97,15 @@ impl Frames {
 #[derive(Default)]
 pub struct Assembler {
     ur_type: Option<String>,
-    decoder: ur::Decoder,
-    single: Option<Vec<u8>>,
-    /// A multi-part frame has been taken by `decoder`.
-    multipart: bool,
+    state: AssemblerState,
+}
+
+#[derive(Default)]
+enum AssemblerState {
+    #[default]
+    Empty,
+    Single(Vec<u8>),
+    Multi(ur::Decoder),
 }
 
 impl fmt::Debug for Assembler {
@@ -122,6 +127,12 @@ impl Assembler {
     pub fn receive(&mut self, frame: &str) -> Result<(), QrError> {
         let frame = frame.trim().to_ascii_lowercase();
         let ur_type = ur_type_of(&frame).ok_or_else(|| QrError::Ur("not a ur: frame".into()))?;
+        self.receive_normalized(&frame, ur_type)
+    }
+
+    /// Like [`Self::receive`], when the caller has already trimmed, lowercased,
+    /// and extracted `ur_type`.
+    pub(crate) fn receive_normalized(&mut self, frame: &str, ur_type: &str) -> Result<(), QrError> {
         if let Some(expected) = &self.ur_type
             && expected != ur_type
         {
@@ -130,27 +141,50 @@ impl Assembler {
                 got: ur_type.to_string(),
             });
         }
-        let (kind, data) = ur::decode(&frame).map_err(ur_error)?;
-        // A single-part frame is a whole payload on its own, so it only ever
-        // repeats itself: a different one, or one next to the parts of an
-        // animation, belongs to another message and must not replace this
-        // one. (The fountain decoder makes the same check between parts.)
-        match kind {
-            ur::ur::Kind::SinglePart => {
-                if self.multipart || self.single.as_ref().is_some_and(|s| *s != data) {
-                    return Err(another_message());
-                }
-                self.single = Some(data);
+        // Single-part frames have `ur:<type>/<body>` (one '/'); multi-part
+        // fountain frames have `ur:<type>/<seq>-<len>/<body>` (two '/').
+        // Dispatching syntactically avoids decoding multi-part frames twice.
+        let body = frame
+            .strip_prefix("ur:")
+            .and_then(|rest| rest.split_once('/'))
+            .map(|(_, rest)| rest)
+            .ok_or_else(|| QrError::Ur("not a ur: frame".into()))?;
+        if !body.contains('/') {
+            let (kind, data) = ur::decode(frame).map_err(ur_error)?;
+            if kind != ur::ur::Kind::SinglePart {
+                return Err(another_message());
             }
-            ur::ur::Kind::MultiPart => {
-                if self.single.is_some() {
+            // A single-part frame is a whole payload on its own, so it only
+            // ever repeats itself: a different one, or one next to the parts of
+            // an animation, belongs to another message and must not replace
+            // this one.
+            match &self.state {
+                AssemblerState::Empty => {
+                    self.state = AssemblerState::Single(data);
+                }
+                AssemblerState::Single(existing) if *existing == data => {}
+                AssemblerState::Single(_) | AssemblerState::Multi(_) => {
                     return Err(another_message());
                 }
-                self.decoder.receive(&frame).map_err(ur_error)?;
-                self.multipart = true;
+            }
+        } else {
+            match &mut self.state {
+                AssemblerState::Empty => {
+                    let mut decoder = ur::Decoder::default();
+                    decoder.receive(frame).map_err(ur_error)?;
+                    self.state = AssemblerState::Multi(decoder);
+                }
+                AssemblerState::Multi(decoder) => {
+                    decoder.receive(frame).map_err(ur_error)?;
+                }
+                AssemblerState::Single(_) => {
+                    return Err(another_message());
+                }
             }
         }
-        self.ur_type = Some(ur_type.to_string());
+        if self.ur_type.is_none() {
+            self.ur_type = Some(ur_type.to_string());
+        }
         Ok(())
     }
 
@@ -162,17 +196,22 @@ impl Assembler {
     /// `(resolved, total)` fragments, for a progress line; `(0, 0)` before
     /// the first frame.
     pub fn progress(&self) -> (usize, usize) {
-        if self.single.is_some() {
-            return (1, 1);
-        }
-        match self.decoder.resolved_fragment_count() {
-            Some(n) => (n, self.decoder.fragment_count()),
-            None => (0, 0),
+        match &self.state {
+            AssemblerState::Empty => (0, 0),
+            AssemblerState::Single(_) => (1, 1),
+            AssemblerState::Multi(decoder) => match decoder.resolved_fragment_count() {
+                Some(n) => (n, decoder.fragment_count()),
+                None => (0, 0),
+            },
         }
     }
 
     pub fn is_complete(&self) -> bool {
-        self.single.is_some() || self.decoder.complete()
+        match &self.state {
+            AssemblerState::Empty => false,
+            AssemblerState::Single(_) => true,
+            AssemblerState::Multi(decoder) => decoder.complete(),
+        }
     }
 
     /// The UR type and the reassembled payload, once complete.
@@ -180,14 +219,14 @@ impl Assembler {
         let Some(ur_type) = self.ur_type.clone() else {
             return Ok(None);
         };
-        if let Some(data) = &self.single {
-            return Ok(Some((ur_type, data.clone())));
+        match &self.state {
+            AssemblerState::Empty => Ok(None),
+            AssemblerState::Single(data) => Ok(Some((ur_type, data.clone()))),
+            AssemblerState::Multi(decoder) => Ok(decoder
+                .message()
+                .map_err(ur_error)?
+                .map(|data| (ur_type, data))),
         }
-        Ok(self
-            .decoder
-            .message()
-            .map_err(ur_error)?
-            .map(|data| (ur_type, data)))
     }
 }
 

@@ -3,12 +3,6 @@
 //! upstream's address APIs, the network-independent parse behind
 //! `address inspect`, and the `ext_gyges_address_labels` table behind
 //! `address new --label` (docs/architecture.md Data model §5.3, `crate::db::labels`).
-//!
-//! The receiver list is built the same way for all three, from the encoded
-//! address, so `address current` and `address inspect` of the same string
-//! always agree. The Orchard receiver is listed once, as Orchard: after NU6.3
-//! the same receiver also takes Ironwood notes (`zcash_keys` "Ironwood
-//! shares the Orchard receiver"), and a UA has no separate Ironwood item.
 
 use zcash_address::unified::{self, Container as _};
 use zcash_address::{ConversionError, ToAddress as _, TryFromAddress, ZcashAddress};
@@ -24,7 +18,7 @@ use zip32::DiversifierIndex;
 use crate::Pool;
 use crate::db;
 use crate::registry::Wallet;
-use crate::tx::{TxError, account_of, internal};
+use crate::tx::account_of;
 
 /// `address new` without `--receivers` (docs/interface.md CLI §2.4): shielded only,
 /// so a fresh address never links to a transparent receiver.
@@ -32,6 +26,23 @@ pub const DEFAULT_RECEIVERS: [Pool; 2] = [Pool::Orchard, Pool::Sapling];
 
 /// Longest label `address new --label` accepts, in bytes.
 pub const MAX_LABEL_BYTES: usize = 128;
+
+/// Why an address operation failed.
+#[derive(Debug, thiserror::Error)]
+pub enum AddressError {
+    #[error("{0}")]
+    NotSynced(String),
+    #[error("{0}")]
+    InvalidArgument(String),
+    #[error("{0}")]
+    UnsupportedPool(String),
+    #[error("{0}")]
+    Internal(String),
+}
+
+fn internal(context: &str, e: impl std::fmt::Display) -> AddressError {
+    AddressError::Internal(format!("{context}: {e}"))
+}
 
 /// One receiver of an address (`gyges.v1.Receiver`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,9 +88,7 @@ impl Inspected {
         self.kind == AddressKind::Tex
     }
 
-    /// Whether the address is usable on `net`. Regtest transparent
-    /// addresses are encoded with testnet's prefixes, so a testnet-encoded
-    /// transparent address is also a regtest one.
+    /// Whether the address is usable on `net`.
     pub fn on_network(&self, net: NetworkType) -> bool {
         self.network == net
             || (net == NetworkType::Regtest
@@ -124,7 +133,6 @@ impl TryFromAddress for Inspected {
                 unified::Receiver::P2sh(h) => Some(transparent_receiver(
                     ZcashAddress::from_transparent_p2sh(net, h),
                 )),
-                // Receiver types this release does not know are not listed.
                 unified::Receiver::Unknown { .. } => None,
             })
             .collect();
@@ -157,7 +165,6 @@ impl TryFromAddress for Inspected {
         ))
     }
 
-    /// The receiver of a TEX address is the P2PKH hash it wraps.
     fn try_from_tex(
         net: NetworkType,
         data: [u8; 20],
@@ -195,8 +202,7 @@ fn sapling_receiver(net: NetworkType, data: [u8; 43]) -> Receiver {
 }
 
 /// Parse any Zcash address without assuming a network: checksum, encoding
-/// and receivers. The error text is safe to print (it never quotes the
-/// input).
+/// and receivers.
 pub fn inspect(s: &str) -> Result<Inspected, String> {
     let addr = ZcashAddress::try_from_encoded(s.trim()).map_err(|e| e.to_string())?;
     addr.convert::<Inspected>().map_err(|e| match e {
@@ -207,7 +213,7 @@ pub fn inspect(s: &str) -> Result<Inspected, String> {
 
 /// The upstream request for a receiver list: listed receivers required,
 /// the others omitted. Ironwood names the Orchard receiver.
-pub fn request_for(pools: &[Pool]) -> Result<UnifiedAddressRequest, TxError> {
+pub fn request_for(pools: &[Pool]) -> Result<UnifiedAddressRequest, AddressError> {
     let pick = |yes: bool| {
         if yes {
             ReceiverRequirement::Require
@@ -218,7 +224,7 @@ pub fn request_for(pools: &[Pool]) -> Result<UnifiedAddressRequest, TxError> {
     let orchard = pools.contains(&Pool::Orchard) || pools.contains(&Pool::Ironwood);
     let sapling = pools.contains(&Pool::Sapling);
     if !orchard && !sapling {
-        return Err(TxError::InvalidArgument(
+        return Err(AddressError::InvalidArgument(
             "a unified address needs a shielded receiver: include orchard or sapling".into(),
         ));
     }
@@ -227,24 +233,24 @@ pub fn request_for(pools: &[Pool]) -> Result<UnifiedAddressRequest, TxError> {
         pick(sapling),
         pick(pools.contains(&Pool::Transparent)),
     )
-    .map_err(|e| TxError::InvalidArgument(format!("receiver list: {e:?}")))
+    .map_err(|e| AddressError::InvalidArgument(format!("receiver list: {e:?}")))
 }
 
 /// Upstream address errors, mapped to what the client can act on.
-fn address_error(context: &str, e: SqliteClientError) -> TxError {
+fn address_error(context: &str, e: SqliteClientError) -> AddressError {
     match e {
-        SqliteClientError::ChainHeightUnknown => TxError::NotSynced(
+        SqliteClientError::ChainHeightUnknown => AddressError::NotSynced(
             "the wallet does not know the chain tip yet; run `gyges sync wait` first".into(),
         ),
-        SqliteClientError::ReachedGapLimit(..) => TxError::InvalidArgument(
+        SqliteClientError::ReachedGapLimit(..) => AddressError::InvalidArgument(
             "every transparent receiver inside the gap limit has been handed out; \
              receive at one of them first, or leave transparent out"
                 .into(),
         ),
         SqliteClientError::AddressGeneration(e) => {
-            TxError::UnsupportedPool(format!("cannot derive the requested receivers: {e}"))
+            AddressError::UnsupportedPool(format!("cannot derive the requested receivers: {e}"))
         }
-        other => TxError::Internal(format!("{context}: {other}")),
+        other => AddressError::Internal(format!("{context}: {other}")),
     }
 }
 
@@ -256,14 +262,9 @@ pub fn diversifier_decimal(j: DiversifierIndex) -> String {
 }
 
 /// The key's current address: the one most recently handed out, by any
-/// receiver set. On a fresh key that is the account's default address,
-/// which upstream exposes with every receiver the key has when it creates
-/// the account. A wallet without any exposed address (none that Gyges
-/// creates) gets the default address of [`DEFAULT_RECEIVERS`], persisted
-/// and marked exposed so that it stays current. Works before the first
-/// sync.
-pub fn current(wallet: &mut Wallet) -> Result<AddressInfo, TxError> {
-    let account = account_of(wallet)?;
+/// receiver set.
+pub fn current(wallet: &mut Wallet) -> Result<AddressInfo, AddressError> {
+    let account = account_of(wallet).map_err(|e| AddressError::Internal(e.to_string()))?;
     let last = wallet
         .get_last_generated_address_matching(account, UnifiedAddressRequest::ALLOW_ALL)
         .map_err(|e| address_error("last generated address", e))?;
@@ -274,15 +275,15 @@ pub fn current(wallet: &mut Wallet) -> Result<AddressInfo, TxError> {
             let acct = wallet
                 .get_account(account)
                 .map_err(|e| address_error("reading the account", e))?
-                .ok_or_else(|| TxError::Internal("the wallet has no account".into()))?;
+                .ok_or_else(|| AddressError::Internal("the wallet has no account".into()))?;
             let (_, j) = acct.uivk().default_address(request).map_err(|e| {
-                TxError::UnsupportedPool(format!("cannot derive the default address: {e}"))
+                AddressError::UnsupportedPool(format!("cannot derive the default address: {e}"))
             })?;
             wallet
                 .get_address_for_index(account, j, request)
                 .map_err(|e| address_error("storing the default address", e))?
                 .ok_or_else(|| {
-                    TxError::Internal("the default diversifier index has no address".into())
+                    AddressError::Internal("the default diversifier index has no address".into())
                 })?
         }
     };
@@ -295,16 +296,16 @@ pub fn new_address(
     wallet: &mut Wallet,
     pools: &[Pool],
     label: Option<&str>,
-) -> Result<AddressInfo, TxError> {
+) -> Result<AddressInfo, AddressError> {
     if let Some(l) = label {
         check_label(l)?;
     }
     let request = request_for(pools)?;
-    let account = account_of(wallet)?;
+    let account = account_of(wallet).map_err(|e| AddressError::Internal(e.to_string()))?;
     let (ua, _) = wallet
         .get_next_available_address(account, request)
         .map_err(|e| address_error("next available address", e))?
-        .ok_or_else(|| TxError::Internal("the wallet has no account".into()))?;
+        .ok_or_else(|| AddressError::Internal("the wallet has no account".into()))?;
     if let Some(l) = label {
         let address = ua.encode(wallet.params());
         db::labels::set(wallet, &address, l, crate::profile::unix_now())
@@ -313,32 +314,28 @@ pub fn new_address(
     describe(wallet, account, &ua)
 }
 
-fn check_label(label: &str) -> Result<(), TxError> {
+fn check_label(label: &str) -> Result<(), AddressError> {
     if label.is_empty() || label.len() > MAX_LABEL_BYTES || label.chars().any(char::is_control) {
-        return Err(TxError::InvalidArgument(format!(
+        return Err(AddressError::InvalidArgument(format!(
             "a label is 1 to {MAX_LABEL_BYTES} bytes without control characters"
         )));
     }
     Ok(())
 }
 
-/// `AddressInfo` for one of the account's addresses.
 /// [`current`], or with `pool` its receiver for that pool as an address of
-/// its own (`address current --pool`, docs/interface.md CLI §2.4), so that whoever pays
-/// it can only pay that pool: Sapling as the standalone `zs` encoding,
-/// transparent as the `t` address, and Ironwood (or Orchard, the same
-/// receiver) as a unified address holding only the Orchard receiver, which
-/// a sender pays into Ironwood since NU6.3. The diversifier index and label
-/// are the unified address's. A current address without that receiver is
-/// refused; `address new --receivers` derives one that has it.
-pub fn current_for_pool(wallet: &mut Wallet, pool: Option<Pool>) -> Result<AddressInfo, TxError> {
+/// its own (`address current --pool`, docs/interface.md CLI §2.4).
+pub fn current_for_pool(
+    wallet: &mut Wallet,
+    pool: Option<Pool>,
+) -> Result<AddressInfo, AddressError> {
     let info = current(wallet)?;
     let Some(pool) = pool else {
         return Ok(info);
     };
     let params = *wallet.params();
     let missing = || {
-        TxError::UnsupportedPool(format!(
+        AddressError::UnsupportedPool(format!(
             "the current address has no {} receiver; derive one with `gyges address new \
              --receivers {}`",
             pool.as_str(),
@@ -360,13 +357,13 @@ pub fn current_for_pool(wallet: &mut Wallet, pool: Option<Pool>) -> Result<Addre
             let Some(zcash_keys::address::Address::Unified(ua)) =
                 zcash_keys::address::Address::decode(&params, &info.address)
             else {
-                return Err(TxError::Internal(
+                return Err(AddressError::Internal(
                     "the current address is not a unified address".into(),
                 ));
             };
             let orchard = ua.orchard().copied().ok_or_else(missing)?;
             UnifiedAddress::from_receivers(Some(orchard), None, None)
-                .ok_or_else(|| TxError::Internal("an Orchard-only unified address".into()))?
+                .ok_or_else(|| AddressError::Internal("an Orchard-only unified address".into()))?
                 .encode(&params)
         }
     };
@@ -384,7 +381,7 @@ fn describe(
     wallet: &mut Wallet,
     account: zcash_client_sqlite::AccountUuid,
     ua: &UnifiedAddress,
-) -> Result<AddressInfo, TxError> {
+) -> Result<AddressInfo, AddressError> {
     let params = *wallet.params();
     let encoded = ua.encode(&params);
     let receivers = inspect(&encoded)
@@ -426,7 +423,6 @@ mod tests {
         ))
         .encode(&p);
         let i = inspect(&t).unwrap();
-        // Regtest transparent addresses use testnet's prefixes.
         assert_eq!(i.network, NetworkType::Test);
         assert!(i.on_network(NetworkType::Regtest));
         assert!(i.on_network(NetworkType::Test));
@@ -456,7 +452,6 @@ mod tests {
         assert!(!mainnet.on_network(NetworkType::Regtest));
 
         assert!(inspect("nonsense").is_err());
-        // One flipped character breaks the checksum.
         let mut bad = t.into_bytes();
         let last = bad.len() - 1;
         bad[last] = if bad[last] == b'a' { b'b' } else { b'a' };

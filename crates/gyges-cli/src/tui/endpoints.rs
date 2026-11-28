@@ -89,7 +89,7 @@ pub fn rows(info: &GetInfoResponse, socket: &str) -> Vec<[Line<'static>; 3]> {
     ]);
 
     let fb = info.fallback.clone().unwrap_or_default();
-    let fb_route = if fb.use_tor { "over Tor" } else { "direct" };
+    let fb_route = crate::display::fallback_route(fb.use_tor);
     out.push([
         cell("archival fallback", Style::new()),
         if fb.grpc_url.is_empty() {
@@ -100,13 +100,13 @@ pub fn rows(info: &GetInfoResponse, socket: &str) -> Vec<[Line<'static>; 3]> {
         if !fb.enabled {
             cell("disabled", dim())
         } else {
+            let trust = crate::display::fallback_trust_name(fb.trust());
             match fb.trust() {
-                FallbackTrust::Verified => cell(format!("verified · {fb_route}"), ok()),
-                FallbackTrust::Untrusted => cell(
-                    format!("untrusted: handoff check failed · {fb_route}"),
-                    bad(),
-                ),
-                _ => cell(format!("untested · {fb_route}"), warn()),
+                FallbackTrust::Verified => cell(format!("{trust} · {fb_route}"), ok()),
+                FallbackTrust::Untrusted => {
+                    cell(format!("{trust}: handoff check failed · {fb_route}"), bad())
+                }
+                _ => cell(format!("{trust} · {fb_route}"), warn()),
             }
         },
     ]);

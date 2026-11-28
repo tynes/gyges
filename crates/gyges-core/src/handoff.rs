@@ -191,10 +191,12 @@ pub fn check_trees(
         size(meta.sapling_tree_size()),
         node.final_sapling_tree(),
         |pos| {
-            wallet.with_sapling_tree_mut(|t| {
-                t.root(Address::from_parts(Level::from(32), 0), pos)
-                    .map(|n| n.to_bytes())
-            })
+            wallet
+                .with_sapling_tree_mut(|t| {
+                    t.root(Address::from_parts(Level::from(32), 0), pos)
+                        .map(|n| n.to_bytes())
+                })
+                .map(Some)
         },
         |n: &sapling::Node| n.to_bytes(),
     );
@@ -206,10 +208,12 @@ pub fn check_trees(
         size(meta.orchard_tree_size()),
         node.final_orchard_tree(),
         |pos| {
-            wallet.with_orchard_tree_mut(|t| {
-                t.root(Address::from_parts(Level::from(32), 0), pos)
-                    .map(|n| n.to_bytes())
-            })
+            wallet
+                .with_orchard_tree_mut(|t| {
+                    t.root(Address::from_parts(Level::from(32), 0), pos)
+                        .map(|n| n.to_bytes())
+                })
+                .map(Some)
         },
         orchard::tree::MerkleHashOrchard::to_bytes,
     );
@@ -218,30 +222,25 @@ pub fn check_trees(
     }
     // A wallet without an Ironwood tree (`with_ironwood_tree_mut` answers
     // `None`) has nothing to compare.
-    let mut has_ironwood = true;
     let ironwood = compare_pool(
         ShieldedPool::Ironwood,
         size(meta.ironwood_tree_size()),
         node.final_ironwood_tree(),
-        |pos| match wallet.with_ironwood_tree_mut(|t| {
-            t.root(Address::from_parts(Level::from(32), 0), pos)
-                .map(|n| n.to_bytes())
-        })? {
-            Some(root) => Ok(root),
-            None => {
-                has_ironwood = false;
-                Ok(orchard::tree::MerkleHashOrchard::empty_root(Level::from(32)).to_bytes())
-            }
+        |pos| {
+            wallet.with_ironwood_tree_mut(|t| {
+                t.root(Address::from_parts(Level::from(32), 0), pos)
+                    .map(|n| n.to_bytes())
+            })
         },
         orchard::tree::MerkleHashOrchard::to_bytes,
     );
-    if has_ironwood && let Err(m) = ironwood {
+    if let Err(m) = ironwood {
         return Ok(Err(m));
     }
     Ok(Ok(()))
 }
 
-type RootResult<E> = Result<[u8; 32], ShardTreeError<E>>;
+type RootResult<E> = Result<Option<[u8; 32]>, ShardTreeError<E>>;
 
 fn compare_pool<H, E: fmt::Display, const D: u8>(
     pool: ShieldedPool,
@@ -267,12 +266,15 @@ where
         return Ok(());
     }
     let node_root = bytes(&node.root());
-    let wallet_root = wallet_root(Position::from(node_size)).map_err(|e| {
+    let Some(wallet_root) = wallet_root(Position::from(node_size)).map_err(|e| {
         Mismatch::new(
             Check::TreeRoots,
             format!("{name} tree root cannot be computed from the backfill: {e}"),
         )
-    })?;
+    })?
+    else {
+        return Ok(());
+    };
     if wallet_root != node_root {
         return Err(Mismatch::new(
             Check::TreeRoots,

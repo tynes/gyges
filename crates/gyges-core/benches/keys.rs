@@ -104,7 +104,8 @@ fn wallets(c: &mut Criterion) {
     });
     let reg = testing::registry(dir.path(), Network::Regtest);
     let entry = reg.resolve("bench").unwrap();
-    gyges_core::sync::WalletView::read(&mut entry.wallet().unwrap(), Some(chain.tip())).unwrap();
+    gyges_core::sync::WalletView::update_and_read(&mut entry.wallet().unwrap(), chain.tip())
+        .unwrap();
     g.bench_function("new-address", |b| {
         b.iter(|| {
             addresses::new_address(&mut entry.wallet().unwrap(), &[Pool::Ironwood], None).unwrap()

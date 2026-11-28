@@ -43,12 +43,8 @@ pub enum DbError {
     Json(#[from] serde_json::Error),
     #[error("wallet database: no {table} row for {key}")]
     NotFound { table: &'static str, key: String },
-}
-
-impl From<DbError> for crate::TxError {
-    fn from(e: DbError) -> Self {
-        Self::Internal(e.to_string())
-    }
+    #[error("wallet database: {0}")]
+    Internal(String),
 }
 
 /// The extension handle, restricted to static SQL.
@@ -193,22 +189,15 @@ text_column!(Protocol);
 /// children.
 #[cfg(test)]
 pub(crate) fn test_wallet() -> (tempfile::TempDir, Wallet) {
-    use zcash_client_backend::data_api::status::TransactionStatusMode;
-    use zcash_client_backend::data_api::transparent_ledger::TransparentLedgerMode;
-    use zcash_client_sqlite::WalletDb;
-    use zcash_client_sqlite::util::SystemClock;
     use zcash_client_sqlite::wallet::init::WalletMigrator;
 
     let dir = tempfile::tempdir().unwrap();
-    let mut w = WalletDb::for_path(
-        dir.path().join("wallet.sqlite"),
+    let mut w = crate::registry::open_wallet_db(
+        &dir.path().join("wallet.sqlite"),
         crate::Network::Regtest.consensus_params(),
-        SystemClock,
-        rand::rand_core::UnwrapErr(rand::rngs::SysRng),
+        false,
     )
-    .unwrap()
-    .with_transparent_ledger_mode(TransparentLedgerMode::Public)
-    .with_status_mode(TransactionStatusMode::Public);
+    .unwrap();
     WalletMigrator::new()
         .with_external_migrations(vec![Box::new(MIGRATION)])
         .init_or_migrate(&mut w)

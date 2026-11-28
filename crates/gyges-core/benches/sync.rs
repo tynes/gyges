@@ -112,7 +112,7 @@ fn check(f: &Fixture) {
         "{}: the wallet's notes and transparent outputs",
         f.name
     );
-    let view = WalletView::read(&mut entry.wallet().unwrap(), Some(f.chain.tip())).unwrap();
+    let view = WalletView::update_and_read(&mut entry.wallet().unwrap(), f.chain.tip()).unwrap();
     assert_eq!(
         view.scanned_tip(),
         f.chain.tip(),
@@ -183,7 +183,7 @@ fn steps(c: &mut Criterion) {
     let (_dir, scanned) = wallet(&f);
     scan_all(&f, &scanned, 1_000);
     g.bench_function("wallet-view-read", |b| {
-        b.iter(|| WalletView::read(&mut scanned.wallet().unwrap(), Some(tip)).unwrap())
+        b.iter(|| WalletView::update_and_read(&mut scanned.wallet().unwrap(), tip).unwrap())
     });
 
     // Matching the cached blocks' transparent outputs against the key's
@@ -196,7 +196,7 @@ fn steps(c: &mut Criterion) {
             for _ in 0..iters {
                 let (_dir, entry) = wallet(&f);
                 let mut w = entry.wallet().unwrap();
-                WalletView::read(&mut w, Some(tip)).unwrap();
+                WalletView::update_and_read(&mut w, tip).unwrap();
                 let t0 = Instant::now();
                 let n = sync::index_transparent(&f.cache, &mut w, all.clone()).unwrap();
                 total += t0.elapsed();

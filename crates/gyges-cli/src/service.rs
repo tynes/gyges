@@ -26,7 +26,7 @@ use gyges_proto::uds;
 use gyges_proto::v1::Network;
 
 use crate::client::Ctx;
-use crate::daemon::{DAEMON_BIN_ENV, daemon_binary};
+use crate::daemon::{DAEMON_BIN_ENV, daemon_binary, wait_for_socket_closed};
 use crate::exit::CliError;
 
 /// The service manager a unit is written for.
@@ -51,7 +51,7 @@ impl Manager {
         }
     }
 
-    /// Where this manager looks for per-user units.
+    /// Where this manager looks for units.
     pub fn unit_dir(self) -> Result<PathBuf, CliError> {
         let home =
             || std::env::home_dir().ok_or_else(|| anyhow!("cannot determine the home directory"));
@@ -65,14 +65,14 @@ impl Manager {
         })
     }
 
-    /// `systemctl` arguments that select this manager's instance.
-    fn systemctl(self, args: &[&str]) -> Vec<String> {
-        let mut v: Vec<String> = Vec::new();
-        if self == Self::SystemdUser {
-            v.push("--user".into());
+    fn backend(self) -> Box<dyn ServiceBackend> {
+        match self {
+            Self::Launchd => Box::new(Launchd {
+                domain: format!("gui/{}", nix::unistd::getuid()),
+            }),
+            Self::SystemdUser => Box::new(Systemd { system: false }),
+            Self::SystemdSystem => Box::new(Systemd { system: true }),
         }
-        v.extend(args.iter().map(|a| a.to_string()));
-        v
     }
 }
 
@@ -89,71 +89,102 @@ pub mod hardened {
     }
 }
 
-/// What the unit runs.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Spec {
+/// Identity of an installed service (all `uninstall` needs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServiceId {
     pub network: Network,
-    /// Absolute path to `gygesd`.
-    pub binary: PathBuf,
-    /// Absolute `GYGES_HOME`, written into the unit when the installing
-    /// shell had one set.
-    pub gyges_home: Option<PathBuf>,
-    /// The admitted uid of a hardened unit.
-    pub allow_uid: Option<u32>,
 }
 
-impl Spec {
+impl ServiceId {
     /// `launchd` label, also the plist's file stem.
-    pub fn label(&self) -> String {
+    pub fn label(self) -> String {
         format!("org.gyges.gygesd.{}", self.network.name())
     }
 
     /// `systemd` unit name.
-    pub fn unit_name(&self) -> String {
+    pub fn unit_name(self) -> String {
         format!("gygesd-{}.service", self.network.name())
     }
+}
 
-    pub fn file_name(&self, manager: Manager) -> String {
-        match manager {
-            Manager::Launchd => format!("{}.plist", self.label()),
-            Manager::SystemdUser | Manager::SystemdSystem => self.unit_name(),
-        }
-    }
+/// User-session vs hardened system deployment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeploymentMode {
+    User {
+        /// Absolute `GYGES_HOME`, written into the unit when the installing
+        /// shell had one set.
+        gyges_home: Option<PathBuf>,
+    },
+    Hardened {
+        /// The admitted uid of the hardened unit.
+        allow_uid: u32,
+    },
+}
 
-    /// The socket the unit's daemon listens on.
-    pub fn socket(&self, manager: Manager, default: &Path) -> PathBuf {
-        match manager {
-            Manager::SystemdSystem => hardened::socket(self.network.name()).into(),
-            _ => default.to_path_buf(),
-        }
-    }
+/// What an installed unit runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallSpec {
+    pub id: ServiceId,
+    /// Absolute path to `gygesd`.
+    pub binary: PathBuf,
+    pub mode: DeploymentMode,
+}
 
-    fn args(&self, manager: Manager) -> Vec<String> {
+impl InstallSpec {
+    fn args(&self) -> Vec<String> {
         let mut v = vec![
             self.binary.display().to_string(),
             "--network".into(),
-            self.network.name().into(),
+            self.id.network.name().into(),
             "--foreground".into(),
         ];
-        if manager == Manager::SystemdSystem {
+        if let DeploymentMode::Hardened { allow_uid } = self.mode {
             v.extend([
                 "--socket".into(),
-                hardened::socket(self.network.name()),
+                hardened::socket(self.id.network.name()),
                 "--socket-group".into(),
                 hardened::ACCOUNT.into(),
+                "--allow-uid".into(),
+                allow_uid.to_string(),
             ]);
-            if let Some(uid) = self.allow_uid {
-                v.extend(["--allow-uid".into(), uid.to_string()]);
-            }
         }
         v
     }
 
+    #[cfg(test)]
     pub fn render(&self, manager: Manager) -> String {
-        match manager {
-            Manager::Launchd => self.render_launchd(),
-            Manager::SystemdUser | Manager::SystemdSystem => self.render_systemd(manager),
+        manager.backend().render(self)
+    }
+
+    pub fn socket(&self, default: &Path) -> PathBuf {
+        match self.mode {
+            DeploymentMode::Hardened { .. } => hardened::socket(self.id.network.name()).into(),
+            DeploymentMode::User { .. } => default.to_path_buf(),
         }
+    }
+}
+
+/// Platform-specific service manager operations.
+trait ServiceBackend {
+    fn file_name(&self, id: ServiceId) -> String;
+    fn render(&self, spec: &InstallSpec) -> String;
+    fn stop(&self, r: &mut dyn Runner, id: ServiceId) -> anyhow::Result<bool>;
+    fn start(&self, r: &mut dyn Runner, id: ServiceId, path: &Path) -> anyhow::Result<()>;
+    fn reload(&self, r: &mut dyn Runner) -> anyhow::Result<()>;
+    fn log_hint(&self, id: ServiceId) -> String;
+    /// Root is not an admitted peer of the hardened daemon, so probing the
+    /// socket is the readiness check there; elsewhere the handshake is.
+    fn probe_only_readiness(&self) -> bool;
+}
+
+struct Launchd {
+    /// `gui/<uid>`.
+    domain: String,
+}
+
+impl ServiceBackend for Launchd {
+    fn file_name(&self, id: ServiceId) -> String {
+        format!("{}.plist", id.label())
     }
 
     /// A `launchd` agent. `KeepAlive.SuccessfulExit = false` restarts the
@@ -161,7 +192,7 @@ impl Spec {
     /// `StandardOutPath`: the daemon logs to `$GYGES_HOME/<network>/logs`,
     /// and a file launchd creates inside the home would be 0644, which the
     /// next start refuses.
-    fn render_launchd(&self) -> String {
+    fn render(&self, spec: &InstallSpec) -> String {
         let mut s = String::from(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
              <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
@@ -170,14 +201,17 @@ impl Spec {
         );
         s += &format!(
             "  <key>Label</key>\n  <string>{}</string>\n",
-            xml(&self.label())
+            xml(&spec.id.label())
         );
         s += "  <key>ProgramArguments</key>\n  <array>\n";
-        for a in self.args(Manager::Launchd) {
+        for a in spec.args() {
             s += &format!("    <string>{}</string>\n", xml(&a));
         }
         s += "  </array>\n";
-        if let Some(home) = &self.gyges_home {
+        if let DeploymentMode::User {
+            gyges_home: Some(home),
+        } = &spec.mode
+        {
             s += &format!(
                 "  <key>EnvironmentVariables</key>\n  <dict>\n    \
                  <key>GYGES_HOME</key>\n    <string>{}</string>\n  </dict>\n",
@@ -193,6 +227,56 @@ impl Spec {
         s
     }
 
+    fn stop(&self, r: &mut dyn Runner, id: ServiceId) -> anyhow::Result<bool> {
+        let args = vec!["bootout".into(), format!("{}/{}", self.domain, id.label())];
+        Ok(r.run("launchctl", &args)?.is_ok())
+    }
+
+    fn start(&self, r: &mut dyn Runner, _id: ServiceId, path: &Path) -> anyhow::Result<()> {
+        let args = vec![
+            "bootstrap".into(),
+            self.domain.clone(),
+            path.display().to_string(),
+        ];
+        if let Err(stderr) = r.run("launchctl", &args)? {
+            bail!("launchctl {} failed: {stderr}", args.join(" "));
+        }
+        Ok(())
+    }
+
+    fn reload(&self, _r: &mut dyn Runner) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn log_hint(&self, id: ServiceId) -> String {
+        format!("launchctl print {}/{}", self.domain, id.label())
+    }
+
+    fn probe_only_readiness(&self) -> bool {
+        false
+    }
+}
+
+struct Systemd {
+    system: bool,
+}
+
+impl Systemd {
+    fn systemctl(&self, args: &[&str]) -> Vec<String> {
+        let mut v = Vec::new();
+        if !self.system {
+            v.push("--user".into());
+        }
+        v.extend(args.iter().map(|a| a.to_string()));
+        v
+    }
+}
+
+impl ServiceBackend for Systemd {
+    fn file_name(&self, id: ServiceId) -> String {
+        id.unit_name()
+    }
+
     /// A `systemd` unit. A daemon that keeps failing (bad config) gives up
     /// after five tries instead of looping forever. `TimeoutStopSec` covers
     /// `daemon.shutdown_grace` (30 s by default).
@@ -202,17 +286,17 @@ impl Spec {
     /// the daemon stops), and the sandboxing lines take away what a wallet
     /// daemon does not need. `ProtectHome=yes` hides `/home`, so neither
     /// `gygesd` nor the node's cookie may live there.
-    fn render_systemd(&self, manager: Manager) -> String {
-        let hard = manager == Manager::SystemdSystem;
-        let exec = self
-            .args(manager)
+    fn render(&self, spec: &InstallSpec) -> String {
+        let hard = matches!(spec.mode, DeploymentMode::Hardened { .. });
+        let exec = spec
+            .args()
             .iter()
             .map(|a| systemd_quote(a))
             .collect::<Vec<_>>()
             .join(" ");
         let mut s = format!(
             "[Unit]\nDescription=Gyges wallet daemon ({}{})\n",
-            self.network.name(),
+            spec.id.network.name(),
             if hard { ", hardened" } else { "" }
         );
         if hard {
@@ -226,37 +310,43 @@ impl Spec {
              Type=simple\n\
              ExecStart={exec}\n"
         );
-        if hard {
-            let net = self.network.name();
-            let a = hardened::ACCOUNT;
-            s += &format!(
-                "User={a}\n\
-                 Group={a}\n\
-                 Environment=\"GYGES_HOME={home}\"\n\
-                 StateDirectory={a}\n\
-                 StateDirectoryMode=0700\n\
-                 RuntimeDirectory={a}/{net}\n\
-                 RuntimeDirectoryMode=0750\n\
-                 UMask=0077\n\
-                 LimitCORE=0\n\
-                 NoNewPrivileges=yes\n\
-                 ProtectSystem=strict\n\
-                 ProtectHome=yes\n\
-                 PrivateTmp=yes\n\
-                 PrivateDevices=yes\n\
-                 ProtectKernelTunables=yes\n\
-                 ProtectKernelModules=yes\n\
-                 ProtectControlGroups=yes\n\
-                 RestrictSUIDSGID=yes\n\
-                 LockPersonality=yes\n\
-                 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\n",
-                home = hardened::HOME
-            );
-        } else if let Some(home) = &self.gyges_home {
-            s += &format!(
-                "Environment={}\n",
-                systemd_quote(&format!("GYGES_HOME={}", home.display()))
-            );
+        match &spec.mode {
+            DeploymentMode::Hardened { .. } => {
+                let net = spec.id.network.name();
+                let a = hardened::ACCOUNT;
+                s += &format!(
+                    "User={a}\n\
+                     Group={a}\n\
+                     Environment=\"GYGES_HOME={home}\"\n\
+                     StateDirectory={a}\n\
+                     StateDirectoryMode=0700\n\
+                     RuntimeDirectory={a}/{net}\n\
+                     RuntimeDirectoryMode=0750\n\
+                     UMask=0077\n\
+                     LimitCORE=0\n\
+                     NoNewPrivileges=yes\n\
+                     ProtectSystem=strict\n\
+                     ProtectHome=yes\n\
+                     PrivateTmp=yes\n\
+                     PrivateDevices=yes\n\
+                     ProtectKernelTunables=yes\n\
+                     ProtectKernelModules=yes\n\
+                     ProtectControlGroups=yes\n\
+                     RestrictSUIDSGID=yes\n\
+                     LockPersonality=yes\n\
+                     RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\n",
+                    home = hardened::HOME
+                );
+            }
+            DeploymentMode::User {
+                gyges_home: Some(home),
+            } => {
+                s += &format!(
+                    "Environment={}\n",
+                    systemd_quote(&format!("GYGES_HOME={}", home.display()))
+                );
+            }
+            DeploymentMode::User { gyges_home: None } => {}
         }
         s += "Restart=on-failure\n\
               RestartSec=10\n\
@@ -269,6 +359,40 @@ impl Spec {
             "WantedBy=default.target\n"
         };
         s
+    }
+
+    fn stop(&self, r: &mut dyn Runner, id: ServiceId) -> anyhow::Result<bool> {
+        let args = self.systemctl(&["disable", "--now", &id.unit_name()]);
+        Ok(r.run("systemctl", &args)?.is_ok())
+    }
+
+    fn start(&self, r: &mut dyn Runner, id: ServiceId, _path: &Path) -> anyhow::Result<()> {
+        for args in [
+            self.systemctl(&["daemon-reload"]),
+            self.systemctl(&["enable", "--now", &id.unit_name()]),
+        ] {
+            if let Err(stderr) = r.run("systemctl", &args)? {
+                bail!("systemctl {} failed: {stderr}", args.join(" "));
+            }
+        }
+        Ok(())
+    }
+
+    fn reload(&self, r: &mut dyn Runner) -> anyhow::Result<()> {
+        let _ = r.run("systemctl", &self.systemctl(&["daemon-reload"]))?;
+        Ok(())
+    }
+
+    fn log_hint(&self, id: ServiceId) -> String {
+        if self.system {
+            format!("journalctl -u {}", id.unit_name())
+        } else {
+            format!("journalctl --user -u {}", id.unit_name())
+        }
+    }
+
+    fn probe_only_readiness(&self) -> bool {
+        self.system
     }
 }
 
@@ -321,88 +445,6 @@ impl Runner for System {
     }
 }
 
-/// The commands that load, start, stop and unload a unit.
-struct Commands {
-    manager: Manager,
-    /// `gui/<uid>` for launchd.
-    domain: String,
-}
-
-impl Commands {
-    fn new(manager: Manager) -> Self {
-        Self {
-            manager,
-            domain: format!("gui/{}", nix::unistd::getuid()),
-        }
-    }
-
-    /// Stop and unload the unit; `true` if it was loaded.
-    fn stop(&self, r: &mut dyn Runner, spec: &Spec) -> anyhow::Result<bool> {
-        let (program, args) = match self.manager {
-            Manager::Launchd => (
-                "launchctl",
-                vec![
-                    "bootout".into(),
-                    format!("{}/{}", self.domain, spec.label()),
-                ],
-            ),
-            Manager::SystemdUser | Manager::SystemdSystem => (
-                "systemctl",
-                self.manager
-                    .systemctl(&["disable", "--now", &spec.unit_name()]),
-            ),
-        };
-        Ok(r.run(program, &args)?.is_ok())
-    }
-
-    /// Load the unit from `path` and start it now and at every login (or
-    /// boot, for a system unit).
-    fn start(&self, r: &mut dyn Runner, spec: &Spec, path: &Path) -> anyhow::Result<()> {
-        let (program, steps): (&str, Vec<Vec<String>>) = match self.manager {
-            Manager::Launchd => (
-                "launchctl",
-                vec![vec![
-                    "bootstrap".into(),
-                    self.domain.clone(),
-                    path.display().to_string(),
-                ]],
-            ),
-            Manager::SystemdUser | Manager::SystemdSystem => (
-                "systemctl",
-                vec![
-                    self.manager.systemctl(&["daemon-reload"]),
-                    self.manager
-                        .systemctl(&["enable", "--now", &spec.unit_name()]),
-                ],
-            ),
-        };
-        for args in steps {
-            if let Err(stderr) = r.run(program, &args)? {
-                bail!("{program} {} failed: {stderr}", args.join(" "));
-            }
-        }
-        Ok(())
-    }
-
-    /// Forget a removed unit file (systemd only).
-    fn reload(&self, r: &mut dyn Runner) -> anyhow::Result<()> {
-        if self.manager != Manager::Launchd {
-            // Best effort: the file is already gone.
-            let _ = r.run("systemctl", &self.manager.systemctl(&["daemon-reload"]))?;
-        }
-        Ok(())
-    }
-
-    /// Where to look when the daemon does not come up.
-    fn log_hint(&self, spec: &Spec) -> String {
-        match self.manager {
-            Manager::Launchd => format!("launchctl print {}/{}", self.domain, spec.label()),
-            Manager::SystemdUser => format!("journalctl --user -u {}", spec.unit_name()),
-            Manager::SystemdSystem => format!("journalctl -u {}", spec.unit_name()),
-        }
-    }
-}
-
 /// `--json` output of `daemon install` / `uninstall`.
 #[derive(Debug, serde::Serialize)]
 pub struct ServiceReport {
@@ -441,17 +483,16 @@ pub fn absolute_daemon_binary() -> Result<PathBuf, CliError> {
     }
 }
 
-/// The spec for `network` from the environment.
-pub fn spec_from_env(network: Network) -> Result<Spec, CliError> {
+/// The user-session install spec for `network` from the environment.
+pub fn user_spec_from_env(network: Network) -> Result<InstallSpec, CliError> {
     let gyges_home = match std::env::var_os("GYGES_HOME") {
         Some(d) if !d.is_empty() => Some(std::path::absolute(PathBuf::from(d))?),
         _ => None,
     };
-    Ok(Spec {
-        network,
+    Ok(InstallSpec {
+        id: ServiceId { network },
         binary: absolute_daemon_binary()?,
-        gyges_home,
-        allow_uid: None,
+        mode: DeploymentMode::User { gyges_home },
     })
 }
 
@@ -563,18 +604,25 @@ fn admitted_user(user: Option<String>) -> Result<Admitted, CliError> {
 async fn install_hardened(ctx: &Ctx, user: Option<String>) -> Result<(), CliError> {
     require_hardened_platform()?;
     let admitted = admitted_user(user)?;
-    let mut spec = spec_from_env(ctx.network.unwrap_or(Network::Mainnet))?;
+    let binary = absolute_daemon_binary()?;
     // `ProtectHome=yes` hides these from the service.
-    if spec.binary.starts_with("/home") || spec.binary.starts_with("/root") {
+    if binary.starts_with("/home") || binary.starts_with("/root") {
         return Err(anyhow!(
             "{} is under a home directory, which the hardened unit cannot see; \
              install gygesd under /usr/local/bin (or set {DAEMON_BIN_ENV})",
-            spec.binary.display()
+            binary.display()
         )
         .into());
     }
-    spec.gyges_home = None;
-    spec.allow_uid = Some(admitted.uid);
+    let spec = InstallSpec {
+        id: ServiceId {
+            network: ctx.network.unwrap_or(Network::Mainnet),
+        },
+        binary,
+        mode: DeploymentMode::Hardened {
+            allow_uid: admitted.uid,
+        },
+    };
 
     let accounts = Accounts::lookup(&admitted.name)?;
     let mut system = System;
@@ -585,7 +633,7 @@ async fn install_hardened(ctx: &Ctx, user: Option<String>) -> Result<(), CliErro
     }
     let manager = Manager::SystemdSystem;
     let report = install_with(ctx, &mut system, manager, &manager.unit_dir()?, &spec, WAIT).await?;
-    let socket = hardened::socket(spec.network.name());
+    let socket = hardened::socket(spec.id.network.name());
     ctx.report(&report, || {
         eprintln!(
             "installed {} and started gygesd for {} as user {}, home {}",
@@ -625,7 +673,7 @@ pub async fn install(ctx: &Ctx, args: InstallArgs) -> Result<(), CliError> {
         return install_hardened(ctx, args.user).await;
     }
     let manager = Manager::native()?;
-    let spec = spec_from_env(ctx.network.unwrap_or(Network::Mainnet))?;
+    let spec = user_spec_from_env(ctx.network.unwrap_or(Network::Mainnet))?;
     let report = install_with(ctx, &mut System, manager, &manager.unit_dir()?, &spec, WAIT).await?;
     ctx.report(&report, || {
         eprintln!(
@@ -646,17 +694,10 @@ pub async fn uninstall(ctx: &Ctx, hardened: bool) -> Result<(), CliError> {
     } else {
         Manager::native()?
     };
-    let spec = spec_from_env(ctx.network.unwrap_or(Network::Mainnet))
-        // Uninstalling must work when gygesd is gone already.
-        .or_else(|_| {
-            Ok::<_, CliError>(Spec {
-                network: ctx.network.unwrap_or(Network::Mainnet),
-                binary: PathBuf::new(),
-                gyges_home: None,
-                allow_uid: None,
-            })
-        })?;
-    let report = uninstall_with(&mut System, manager, &manager.unit_dir()?, &spec)?;
+    let id = ServiceId {
+        network: ctx.network.unwrap_or(Network::Mainnet),
+    };
+    let report = uninstall_with(&mut System, manager, &manager.unit_dir()?, id)?;
     ctx.report(&report, || {
         if report.running {
             eprintln!(
@@ -686,19 +727,16 @@ pub async fn install_with(
     runner: &mut dyn Runner,
     manager: Manager,
     unit_dir: &Path,
-    spec: &Spec,
+    spec: &InstallSpec,
     wait: Duration,
 ) -> Result<ServiceReport, CliError> {
-    let cmds = Commands::new(manager);
-    let path = unit_dir.join(spec.file_name(manager));
-    let socket = spec.socket(manager, &ctx.socket);
+    let backend = manager.backend();
+    let path = unit_dir.join(backend.file_name(spec.id));
+    let socket = spec.socket(&ctx.socket);
 
     // Reinstalling restarts: stop the old service and wait for its socket.
-    if cmds.stop(runner, spec)? {
-        let deadline = Instant::now() + wait;
-        while uds::probe(&socket).await.is_ok() && Instant::now() < deadline {
-            tokio::time::sleep(POLL).await;
-        }
+    if backend.stop(runner, spec.id)? {
+        let _ = wait_for_socket_closed(&socket, wait, POLL, false).await;
     }
     // A daemon still answering was started by hand; a unit would fail on
     // its pid lock and restart forever.
@@ -713,15 +751,13 @@ pub async fn install_with(
 
     std::fs::create_dir_all(unit_dir)
         .with_context(|| format!("cannot create {}", unit_dir.display()))?;
-    std::fs::write(&path, spec.render(manager))
+    std::fs::write(&path, backend.render(spec))
         .with_context(|| format!("cannot write {}", path.display()))?;
-    cmds.start(runner, spec, &path)?;
+    backend.start(runner, spec.id, &path)?;
 
     let deadline = Instant::now() + wait;
     let up = loop {
-        // Root is not an admitted peer of the hardened daemon, so there the
-        // socket accepting is the signal; elsewhere the handshake is.
-        let r = if manager == Manager::SystemdSystem {
+        let r = if backend.probe_only_readiness() {
             uds::probe(&socket).await.map_err(|e| e.to_string())
         } else {
             ctx.connect().await.map(drop).map_err(|e| e.message())
@@ -739,14 +775,14 @@ pub async fn install_with(
             path.display(),
             socket.display(),
             wait.as_secs(),
-            cmds.log_hint(spec)
+            backend.log_hint(spec.id)
         )
         .into());
     }
     Ok(ServiceReport {
         manager,
         unit_path: path.display().to_string(),
-        network: spec.network.name().into(),
+        network: spec.id.network.name().into(),
         running: true,
     })
 }
@@ -755,23 +791,23 @@ pub fn uninstall_with(
     runner: &mut dyn Runner,
     manager: Manager,
     unit_dir: &Path,
-    spec: &Spec,
+    id: ServiceId,
 ) -> Result<ServiceReport, CliError> {
-    let cmds = Commands::new(manager);
-    let path = unit_dir.join(spec.file_name(manager));
-    let was_loaded = cmds.stop(runner, spec)?;
+    let backend = manager.backend();
+    let path = unit_dir.join(backend.file_name(id));
+    let was_loaded = backend.stop(runner, id)?;
     let existed = match std::fs::remove_file(&path) {
         Ok(()) => true,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => return Err(anyhow!("cannot remove {}: {e}", path.display()).into()),
     };
     if existed {
-        cmds.reload(runner)?;
+        backend.reload(runner)?;
     }
     Ok(ServiceReport {
         manager,
         unit_path: path.display().to_string(),
-        network: spec.network.name().into(),
+        network: id.network.name().into(),
         running: was_loaded || existed,
     })
 }
@@ -780,12 +816,15 @@ pub fn uninstall_with(
 mod tests {
     use super::*;
 
-    fn spec(home: Option<&str>) -> Spec {
-        Spec {
-            network: Network::Testnet,
+    fn spec(home: Option<&str>) -> InstallSpec {
+        InstallSpec {
+            id: ServiceId {
+                network: Network::Testnet,
+            },
             binary: "/opt/gyges bin/gygesd".into(),
-            gyges_home: home.map(PathBuf::from),
-            allow_uid: None,
+            mode: DeploymentMode::User {
+                gyges_home: home.map(PathBuf::from),
+            },
         }
     }
 
@@ -873,12 +912,14 @@ mod tests {
     #[test]
     fn uninstall_stops_removes_and_is_idempotent() {
         let dir = tempfile::tempdir().unwrap();
-        let s = spec(None);
-        let path = dir.path().join(s.unit_name());
+        let id = ServiceId {
+            network: Network::Testnet,
+        };
+        let path = dir.path().join(id.unit_name());
         std::fs::write(&path, "x").unwrap();
 
         let mut r = Recorder::default();
-        let rep = uninstall_with(&mut r, Manager::SystemdUser, dir.path(), &s).unwrap();
+        let rep = uninstall_with(&mut r, Manager::SystemdUser, dir.path(), id).unwrap();
         assert!(rep.running && !path.exists());
         assert_eq!(
             r.calls,
@@ -893,7 +934,7 @@ mod tests {
             failing: vec!["launchctl bootout"],
             ..Default::default()
         };
-        let rep = uninstall_with(&mut r, Manager::Launchd, dir.path(), &s).unwrap();
+        let rep = uninstall_with(&mut r, Manager::Launchd, dir.path(), id).unwrap();
         assert!(!rep.running);
         assert_eq!(r.calls.len(), 1);
         assert!(r.calls[0].starts_with("launchctl bootout gui/"));
@@ -942,7 +983,8 @@ mod tests {
                 "systemctl --user enable --now gygesd-testnet.service"
             ]
         );
-        let unit = std::fs::read_to_string(dir.path().join("units").join(s.unit_name())).unwrap();
+        let unit =
+            std::fs::read_to_string(dir.path().join("units").join(s.id.unit_name())).unwrap();
         assert_eq!(unit, s.render(Manager::SystemdUser));
         assert!(
             err.message()
@@ -985,9 +1027,13 @@ mod tests {
 
     #[test]
     fn hardened_unit_runs_as_gyges_with_its_socket_outside_the_home() {
-        let mut s = spec(Some("/ignored"));
-        s.gyges_home = None;
-        s.allow_uid = Some(1000);
+        let s = InstallSpec {
+            id: ServiceId {
+                network: Network::Testnet,
+            },
+            binary: "/opt/gyges bin/gygesd".into(),
+            mode: DeploymentMode::Hardened { allow_uid: 1000 },
+        };
         let u = s.render(Manager::SystemdSystem);
         assert!(
             u.contains(
@@ -1011,13 +1057,10 @@ mod tests {
             assert!(u.contains(line), "{line}{u}");
         }
         assert_eq!(
-            s.socket(Manager::SystemdSystem, Path::new("/x")),
+            s.socket(Path::new("/x")),
             Path::new("/run/gyges/testnet/gygesd.sock")
         );
-        assert_eq!(
-            s.socket(Manager::SystemdUser, Path::new("/x")),
-            Path::new("/x")
-        );
+        assert_eq!(spec(None).socket(Path::new("/x")), Path::new("/x"));
         assert_eq!(
             Manager::SystemdSystem.unit_dir().unwrap(),
             Path::new("/etc/systemd/system")
@@ -1049,10 +1092,12 @@ mod tests {
     #[test]
     fn hardened_uninstall_uses_the_system_instance() {
         let dir = tempfile::tempdir().unwrap();
-        let s = spec(None);
-        std::fs::write(dir.path().join(s.unit_name()), "x").unwrap();
+        let id = ServiceId {
+            network: Network::Testnet,
+        };
+        std::fs::write(dir.path().join(id.unit_name()), "x").unwrap();
         let mut r = Recorder::default();
-        uninstall_with(&mut r, Manager::SystemdSystem, dir.path(), &s).unwrap();
+        uninstall_with(&mut r, Manager::SystemdSystem, dir.path(), id).unwrap();
         assert_eq!(
             r.calls,
             [

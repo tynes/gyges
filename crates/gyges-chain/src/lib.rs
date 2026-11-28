@@ -1,27 +1,22 @@
 //! Chain access for `gygesd` (docs/architecture.md Components §3.1, docs/architecture.md Sync).
 //!
-//! * [`ChainBackend`] – the node-facing operations the wallet core and the
-//!   sync scheduler need: node bounds, tree states, block hashes and
-//!   synthetic `CompactBlock`s for a height range (Case A);
-//! * [`rpc::ZakuraRpcBackend`] – its implementation over the JSON-RPC of a
-//!   local pruned `zakurad`, building compact blocks from `getblock(h, 0)`;
+//! * [`ChainBackend`] – common chain operations shared by both routes (node
+//!   bounds, tree states, block hashes, compact blocks, subtree roots,
+//!   broadcast, tx status);
+//! * [`LocalNodeBackend`] – local-node-only operations (`mempool_txids`,
+//!   `fetch_transaction`), implemented by [`rpc::ZakuraRpcBackend`];
+//! * [`FallbackBackend`] – archival fallback operations (`address_utxos`,
+//!   `raw_transaction`, Tor/endpoint metadata), implemented by
+//!   [`lwd::ArtiTorLwdBackend`];
 //! * [`compact`] – the raw-block → `CompactBlock` builder, which also carries
 //!   every transparent input and output so that Case A can index transparent
 //!   history without a node-side address index;
-//! * [`lwd::ArtiTorLwdBackend`] – the same trait over a lightwalletd / zaino
-//!   `CompactTxStreamer` endpoint, reached through the embedded Tor client
-//!   (`zcash_client_backend::tor`, arti) or directly (regtest and CI), for
-//!   the historical backfill below the node's retention window (Case B);
 //! * [`fetch::fill_cache`] – streams a range from either backend into the
 //!   cache in `cache.fetch_batch`-sized, `prev_hash`-checked chunks, tagged
 //!   with where it came from;
 //! * [`cache::BlockDb`] – the shared `cache/blocks.sqlite`, implementing the
 //!   upstream `BlockSource` and `BlockCache` traits so that
 //!   `scan_cached_blocks` reads it unchanged.
-//!
-//! With the `test-util` feature, the `testing` module provides an in-process
-//! fake `zakurad`, an in-process fake lightwalletd and a synthetic block
-//! builder.
 
 #![forbid(unsafe_code)]
 
@@ -32,6 +27,7 @@ pub mod lwd;
 pub mod rpc;
 #[cfg(feature = "test-util")]
 pub mod testing;
+pub(crate) mod upgrades;
 
 use std::fmt;
 use std::future::Future;
@@ -156,18 +152,13 @@ impl StatusCell {
 
 /// One completed 2^16-leaf subtree of a note commitment tree, as
 /// `z_getsubtreesbyindex` (node) and `GetSubtreeRoots` (lightwalletd) report
-/// it. The handoff validation of docs/architecture.md Sync §5.2 compares the two sources index
-/// by index; the scheduler hands the roots to `put_sapling_subtree_roots` /
-/// `put_orchard_subtree_roots` through [`SubtreeRoot::sapling`] and
-/// [`SubtreeRoot::orchard`].
+/// it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubtreeRoot {
     pub pool: ShieldedPool,
     /// Position of the subtree in the tree (the first is 0).
     pub index: u32,
-    /// The subtree's Merkle root, raw node bytes (the encoding both sources
-    /// use: the node's `to_bytes()` as hex, lightwalletd's `root_hash` as
-    /// bytes, neither reversed).
+    /// The subtree's Merkle root, raw node bytes (neither reversed).
     pub root: [u8; 32],
     /// Height of the block whose commitment completed the subtree.
     pub end_height: BlockHeight,
@@ -196,6 +187,13 @@ impl SubtreeRoot {
     }
 }
 
+/// Every shielded pool in wire order.
+pub const ALL_SHIELDED_POOLS: [ShieldedPool; 3] = [
+    ShieldedPool::Sapling,
+    ShieldedPool::Orchard,
+    ShieldedPool::Ironwood,
+];
+
 /// The pool name both `z_getsubtreesbyindex` and `z_gettreestate` use.
 pub const fn pool_name(pool: ShieldedPool) -> &'static str {
     match pool {
@@ -203,6 +201,13 @@ pub const fn pool_name(pool: ShieldedPool) -> &'static str {
         ShieldedPool::Orchard => "orchard",
         ShieldedPool::Ironwood => "ironwood",
     }
+}
+
+/// Inverse of [`pool_name`].
+pub fn pool_from_name(name: &str) -> Option<ShieldedPool> {
+    ALL_SHIELDED_POOLS
+        .into_iter()
+        .find(|&p| pool_name(p) == name)
 }
 
 /// Why the node could not answer.
@@ -248,19 +253,15 @@ pub enum TxStatus {
 /// A boxed future, for the object-safe async methods below.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// The node-facing operations `gygesd` needs.
-///
-/// Implemented by [`ZakuraRpcBackend`] (Case A), [`ArtiTorLwdBackend`]
-/// (Case B) and by test fakes. Scanning itself goes through
-/// `zcash_client_backend`'s `BlockSource` / `BlockCache` over the shared
-/// [`BlockDb`]; this trait is how the cache gets filled ([`fill_cache`]).
+/// The common chain operations supported by both the local node
+/// ([`ZakuraRpcBackend`]) and the archival fallback ([`ArtiTorLwdBackend`]).
 pub trait ChainBackend: Send + Sync + fmt::Debug {
     /// Where this backend's blocks come from, hence how they are tagged in
     /// the cache.
     fn source(&self) -> Source;
 
-    /// `getblockchaininfo`, reduced to what the scheduler needs. Also
-    /// refreshes [`ChainBackend::status`].
+    /// `getblockchaininfo` / `GetLatestBlock`, reduced to what the scheduler
+    /// needs. Also refreshes [`ChainBackend::status`].
     fn node_bounds(&self) -> BoxFuture<'_, Result<NodeBounds, ChainError>>;
 
     /// The cached outcome of the last [`ChainBackend::node_bounds`] call;
@@ -268,63 +269,31 @@ pub trait ChainBackend: Send + Sync + fmt::Debug {
     fn status(&self) -> NodeStatus;
 
     /// The note commitment tree frontiers and block hash as of the end of
-    /// block `height` (`z_gettreestate(height)`), used as the prior chain
-    /// state of an account born at `height + 1`. A pruned node can only
-    /// answer for `height >= retained_from`; below that it returns
-    /// [`ChainError::TreeStateUnavailable`].
+    /// block `height` (`z_gettreestate(height)` / `GetTreeState`), used as the
+    /// prior chain state of an account born at `height + 1`.
     fn chain_state(&self, height: BlockHeight) -> BoxFuture<'_, Result<ChainState, ChainError>>;
 
-    /// `getblockhash(height)`, in internal byte order. Works at every height
-    /// a node has headers for, pruned or not (docs/architecture.md Sync §1).
+    /// `getblockhash(height)` / `GetBlock`, in internal byte order.
     fn block_hash(&self, height: BlockHeight) -> BoxFuture<'_, Result<[u8; 32], ChainError>>;
 
-    /// Synthetic compact blocks for `range` (ascending, contiguous, linked by
-    /// `prev_hash`), built from `getblock(h, 0)`. The caller bounds the
-    /// range to `cache.fetch_batch`. [`ChainError::BlockUnavailable`] for a
-    /// height the node has pruned or does not have yet.
+    /// Compact blocks for `range` (ascending, contiguous, linked by
+    /// `prev_hash`). [`ChainError::BlockUnavailable`] for a height the backend
+    /// does not store or does not have yet.
     fn compact_blocks(
         &self,
         range: Range<BlockHeight>,
     ) -> BoxFuture<'_, Result<Vec<CompactBlock>, ChainError>>;
 
-    /// `sendrawtransaction(hex)`: hand a signed transaction to the node's
-    /// mempool. A node that
-    /// accepts the connection but refuses the transaction answers
-    /// [`ChainError::Rejected`] with its own text, which `tx send` shows
-    /// verbatim as `NODE_REJECTED`.
+    /// Broadcast a signed transaction. A rejection from the node is returned as
+    /// [`ChainError::Rejected`].
     fn send_raw_transaction(&self, raw: Vec<u8>) -> BoxFuture<'_, Result<(), ChainError>>;
 
-    /// `getrawtransaction(txid, 1)`: whether the node has the transaction in
-    /// its mempool or its main chain. `txid` is in internal byte order.
+    /// Whether the backend knows about `txid` (mempool or mined height).
+    /// `txid` is in internal byte order.
     fn transaction_status(&self, txid: [u8; 32]) -> BoxFuture<'_, Result<TxStatus, ChainError>>;
 
-    /// `getrawmempool`: the txids in the node's mempool, in internal byte
-    /// order (docs/architecture.md Sync §7). Only the local node is asked; a backend without
-    /// a mempool listing (the fallback endpoint, which must not learn what
-    /// the wallet looks at) refuses.
-    fn mempool_txids(&self) -> BoxFuture<'_, Result<Vec<[u8; 32]>, ChainError>> {
-        Box::pin(async { Err(ChainError::Rpc("no mempool listing on this backend".into())) })
-    }
-
-    /// `getrawtransaction(txid, 1)`'s raw bytes: the transaction if the node
-    /// has it in its mempool or main chain, `None` if it does not (evicted,
-    /// mined and pruned, never seen). `txid` is in internal byte order.
-    fn fetch_transaction(
-        &self,
-        _txid: [u8; 32],
-    ) -> BoxFuture<'_, Result<Option<Vec<u8>>, ChainError>> {
-        Box::pin(async {
-            Err(ChainError::Rpc(
-                "no transaction lookup on this backend".into(),
-            ))
-        })
-    }
-
     /// Completed subtree roots of `pool`'s note commitment tree from
-    /// `start_index` on, at most `max_entries` of them (0 for all):
-    /// `z_getsubtreesbyindex` on the node, `GetSubtreeRoots` on lightwalletd.
-    /// Ascending, contiguous indices; an index the source has not completed
-    /// (or, on a node still rebuilding its index, not rebuilt) ends the list.
+    /// `start_index` on, at most `max_entries` of them (0 for all).
     fn subtree_roots(
         &self,
         pool: ShieldedPool,
@@ -332,6 +301,49 @@ pub trait ChainBackend: Send + Sync + fmt::Debug {
         max_entries: u32,
     ) -> BoxFuture<'_, Result<Vec<SubtreeRoot>, ChainError>>;
 }
+
+/// Local-node-only operations (mempool listing and raw transaction fetch).
+/// The fallback endpoint intentionally does not implement this trait so it
+/// can never learn which transactions the wallet inspects.
+pub trait LocalNodeBackend: ChainBackend {
+    /// `getrawmempool`: the txids in the node's mempool, in internal byte
+    /// order (docs/architecture.md Sync §7).
+    fn mempool_txids(&self) -> BoxFuture<'_, Result<Vec<[u8; 32]>, ChainError>>;
+
+    /// `getrawtransaction(txid, 1)`'s raw bytes: the transaction if the node
+    /// has it in its mempool or main chain, `None` otherwise.
+    fn fetch_transaction(
+        &self,
+        txid: [u8; 32],
+    ) -> BoxFuture<'_, Result<Option<Vec<u8>>, ChainError>>;
+}
+
+/// Archival fallback endpoint operations (Tor state, endpoint metadata,
+/// historical transparent UTXO lookup and raw tx fetch for handoff checks).
+pub trait FallbackBackend: ChainBackend {
+    fn endpoint(&self) -> String;
+    fn transport(&self) -> &Transport;
+    fn is_onion(&self) -> bool;
+    fn tor_state(&self) -> TorState;
+
+    /// `GetAddressUtxos(addresses, start)`: outputs the endpoint reports
+    /// unspent at `addresses`, mined at `start` or above.
+    fn address_utxos(
+        &self,
+        addresses: Vec<String>,
+        start: BlockHeight,
+    ) -> BoxFuture<'_, Result<Vec<AddressUtxo>, ChainError>>;
+
+    /// `GetTransaction(txid)`: raw bytes and height (0 for mempool, `u64::MAX`
+    /// for fork), or `None` when unknown.
+    fn raw_transaction(
+        &self,
+        txid: [u8; 32],
+    ) -> BoxFuture<'_, Result<Option<RawTransaction>, ChainError>>;
+}
+
+/// Result of fetching a raw transaction `(bytes, height)` from a fallback backend.
+pub type RawTransaction = (Vec<u8>, u64);
 
 /// Block and transaction hashes as the JSON-RPC and explorers print them:
 /// byte-reversed hex.
@@ -361,6 +373,86 @@ pub(crate) fn hex32(hex_str: &str, what: impl fmt::Display) -> Result<[u8; 32], 
 pub(crate) fn bytes32(bytes: &[u8], what: impl fmt::Display) -> Result<[u8; 32], ChainError> {
     <[u8; 32]>::try_from(bytes)
         .map_err(|_| ChainError::Rpc(format!("{what} has {} bytes, expected 32", bytes.len())))
+}
+
+/// Narrow a wire `u64` height into a [`BlockHeight`].
+pub(crate) fn height_of(
+    height: u64,
+    context: impl fmt::Display,
+) -> Result<BlockHeight, ChainError> {
+    u32::try_from(height)
+        .map(BlockHeight::from_u32)
+        .map_err(|_| ChainError::Rpc(format!("{context}: height {height} does not fit a u32")))
+}
+
+/// Verify that a response echoed the requested block height.
+pub(crate) fn expect_height(
+    got: u64,
+    expected: BlockHeight,
+    context: impl fmt::Display,
+) -> Result<(), ChainError> {
+    if got != u64::from(u32::from(expected)) {
+        return Err(ChainError::Rpc(format!("{context} answered height {got}")));
+    }
+    Ok(())
+}
+
+/// Validate a single block against its expected height and preceding block.
+pub(crate) fn validate_block_step(
+    block: &CompactBlock,
+    expected: u32,
+    prev: Option<&CompactBlock>,
+    context: impl fmt::Display,
+) -> Result<(), ChainError> {
+    if block.height != u64::from(expected) {
+        return Err(ChainError::Rpc(format!(
+            "{context} answered height {} where {expected} was due",
+            block.height
+        )));
+    }
+    bytes32(&block.hash, format_args!("{context}: hash"))?;
+    if let Some(prev) = prev
+        && block.prev_hash != prev.hash
+    {
+        return Err(ChainError::Rpc(format!(
+            "{context}: block {} (prev {}) does not link to block {} ({})",
+            block.height,
+            display_hash(&block.prev_hash),
+            prev.height,
+            display_hash(&prev.hash)
+        )));
+    }
+    Ok(())
+}
+
+/// Validate that `blocks` covers `range` contiguously with 32-byte hashes and
+/// valid `prev_hash` linkage.
+pub(crate) fn validate_block_batch(
+    range: Range<BlockHeight>,
+    blocks: &[CompactBlock],
+    context: impl fmt::Display,
+) -> Result<(), ChainError> {
+    let start = u32::from(range.start);
+    let end = u32::from(range.end);
+    let wanted = usize::try_from(end.saturating_sub(start)).unwrap_or(usize::MAX);
+    let mut prev: Option<&CompactBlock> = None;
+    for (idx, block) in blocks.iter().enumerate() {
+        let expected = start + idx as u32;
+        validate_block_step(block, expected, prev, &context)?;
+        prev = Some(block);
+    }
+    if blocks.len() < wanted {
+        return Err(ChainError::BlockUnavailable {
+            height: BlockHeight::from_u32(start + blocks.len() as u32),
+        });
+    }
+    if blocks.len() > wanted {
+        return Err(ChainError::Rpc(format!(
+            "{context} returned {} blocks, expected {wanted}",
+            blocks.len()
+        )));
+    }
+    Ok(())
 }
 
 /// Refuse a source that serves another chain than `params`' and return
@@ -426,7 +518,6 @@ mod tests {
             root: bytes,
             end_height: BlockHeight::from_u32(10),
         };
-        // Zero is a valid field element in both curves; all-ones is not.
         assert!(root(ShieldedPool::Sapling, [0; 32]).sapling().is_some());
         assert!(root(ShieldedPool::Sapling, [0xff; 32]).sapling().is_none());
         assert!(root(ShieldedPool::Sapling, [0; 32]).orchard().is_none());
@@ -435,6 +526,9 @@ mod tests {
         assert!(root(ShieldedPool::Orchard, [0xff; 32]).orchard().is_none());
         assert!(root(ShieldedPool::Orchard, [0; 32]).sapling().is_none());
         assert_eq!(pool_name(ShieldedPool::Ironwood), "ironwood");
+        for p in ALL_SHIELDED_POOLS {
+            assert_eq!(pool_from_name(pool_name(p)), Some(p));
+        }
     }
 
     #[test]
@@ -455,7 +549,6 @@ mod tests {
             ..b.clone()
         };
         assert_eq!(syncing.blocks_behind(), 4_578_977);
-        // An estimate below the tip is not "ahead".
         let ahead = NodeBounds {
             estimated_height: Some(BlockHeight::from_u32(90)),
             ..b

@@ -17,11 +17,12 @@ use gyges_proto::v1::{
 use crate::amount::format_zec;
 
 use super::addresses::{AddrView, AddressBook, Modal};
-use super::agent::{AgentPane, AgentReply, AgentRequest, MAX_INPUT, Speaker};
+use super::agent::{AgentPane, AgentReply, AgentRequest, MAX_INPUT, SendDraft, Speaker};
+use super::input::{paste_single_line, push_char};
 use super::logs::{LogRequest, LogStatus, LogView};
 use super::notify::{Notice, Seen};
 use super::poll::EventsMode;
-use super::send::{Flow, SendReply, SendSpec, SendUpdate, Stage};
+use super::send::{Flow, Form, SendEffects, SendReply, SendSpec, SendUpdate, Stage, cannot_send};
 
 /// The longest label `n` accepts.
 const MAX_LABEL: usize = 64;
@@ -69,16 +70,22 @@ pub enum Event {
         id: u64,
         update: SendUpdate,
     },
-    /// An `InspectAddress` answer for the send form.
+    /// An `InspectAddress` answer for send `id`'s form.
     Inspected {
+        id: u64,
         address: String,
         result: Result<InspectAddressResponse, String>,
     },
-    /// The camera's `(resolved, total)` fragments.
-    #[cfg_attr(not(feature = "camera"), allow(dead_code))]
-    ScanProgress((usize, usize)),
-    /// The camera read the device's answer, or gave up.
-    Scanned(Result<Vec<u8>, String>),
+    /// The camera's `(resolved, total)` fragments for send `id`.
+    ScanProgress {
+        id: u64,
+        fragments: (usize, usize),
+    },
+    /// The camera read the device's answer for send `id`, or gave up.
+    Scanned {
+        id: u64,
+        result: Result<Vec<u8>, String>,
+    },
     /// The agent backend's answer.
     AgentReply(Result<AgentReply, String>),
     /// Whether `WatchEvents` is streaming.
@@ -111,16 +118,17 @@ pub enum Action {
     StartLogs(LogRequest),
     /// Close the log stream.
     StopLogs,
-    /// `InspectAddress` for the send form's recipient.
-    Inspect(String),
+    /// `InspectAddress` for send `id`'s form recipient.
+    Inspect { id: u64, address: String },
     /// The dry run of send `id`, on a connection of its own.
     DryRun { id: u64, spec: SendSpec },
     /// The real request of send `id`, on a connection of its own.
     Execute { id: u64, spec: SendSpec },
     /// Answer the running send's signature request.
     Reply(SendReply),
-    /// Read the Keystone's answer with the camera.
+    /// Read the Keystone's answer with the camera for send `id`.
     ScanCamera {
+        id: u64,
         answer: &'static str,
         request: Vec<u8>,
     },
@@ -228,6 +236,17 @@ impl Tab {
     }
 }
 
+/// The single active modal or focus overlay (at most one can be open at once).
+#[derive(Debug, Default)]
+pub enum Overlay {
+    #[default]
+    None,
+    Help,
+    Agent,
+    Receive(Modal),
+    Send(Box<Stage>),
+}
+
 #[derive(Debug)]
 pub struct App {
     pub interval: Duration,
@@ -240,7 +259,6 @@ pub struct App {
     /// The selected key, by id, so it survives keys being added.
     pub selected: Option<String>,
     pub tab: Tab,
-    pub help: bool,
     pub notes_filter: NotesFilter,
     /// Row selected in the Notes tab, within the filtered list.
     pub notes_cursor: usize,
@@ -254,16 +272,14 @@ pub struct App {
     pub book: AddressBook,
     /// The Logs tab's stream and buffer.
     pub logs: LogView,
-    /// The send / shield modal.
-    pub send: Option<Stage>,
     /// The current send's number; answers for an older one are dropped.
     pub(super) send_id: u64,
     /// The agent bar at the bottom.
     pub agent: AgentPane,
     /// How changes reach the TUI (the Endpoints tab shows it).
     pub events: EventsMode,
-    /// The receive overlays (QR, new-address prompt).
-    pub modal: Option<Modal>,
+    /// The active modal / overlay, if any.
+    pub overlay: Overlay,
     /// `c` pressed before the address was loaded: copy it when it arrives.
     copy_pending: Option<(String, AddrView)>,
     /// At least one poll cycle finished.
@@ -284,7 +300,6 @@ impl App {
             wallets: BTreeMap::new(),
             selected: None,
             tab: Tab::Overview,
-            help: false,
             notes_filter: NotesFilter::Unspent,
             notes_cursor: 0,
             tx_cursor: 0,
@@ -293,19 +308,95 @@ impl App {
             addr_view: AddrView::Unified,
             book: AddressBook::default(),
             logs: LogView::default(),
-            send: None,
             send_id: 0,
             events: EventsMode::Unknown,
             agent: AgentPane {
                 backend_name: "backend not configured".into(),
                 ..AgentPane::default()
             },
-            modal: None,
+            overlay: Overlay::None,
             copy_pending: None,
             loaded: false,
             quit: false,
             now: Instant::now(),
             actions: Vec::new(),
+        }
+    }
+
+    pub fn is_help(&self) -> bool {
+        matches!(self.overlay, Overlay::Help)
+    }
+
+    pub fn agent_focused(&self) -> bool {
+        matches!(self.overlay, Overlay::Agent)
+    }
+
+    #[cfg(test)]
+    pub fn receive_modal(&self) -> Option<&Modal> {
+        match &self.overlay {
+            Overlay::Receive(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn send_stage(&self) -> Option<&Stage> {
+        match &self.overlay {
+            Overlay::Send(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Shared check for panes that need a wallet-backed key on a non-airgapped daemon.
+    pub fn wallet_unavailable_reason(
+        &self,
+        no_key: &'static str,
+        airgapped: &'static str,
+        signer_only: &'static str,
+    ) -> Option<&'static str> {
+        let Some(k) = self.selected_key() else {
+            return Some(no_key);
+        };
+        if self.airgapped() {
+            return Some(airgapped);
+        }
+        if k.signing_mode() == SigningMode::SignerOnly {
+            return Some(signer_only);
+        }
+        None
+    }
+
+    fn apply_send_effects(&mut self, effects: SendEffects) {
+        self.actions.extend(effects.actions);
+        if let Some((level, text)) = effects.toast {
+            self.toast(level, text);
+        }
+    }
+
+    fn open_send(&mut self, flow: Flow) {
+        let Some(k) = self.selected_key() else { return };
+        if let Some(why) = cannot_send(self) {
+            self.toast(Level::Bad, why);
+            return;
+        }
+        let key_id = k.key_id.clone();
+        self.send_id += 1;
+        self.overlay = Overlay::Send(Box::new(Stage::Form(Form::new(flow, key_id))));
+    }
+
+    fn open_send_draft(&mut self, draft: SendDraft) {
+        self.open_send(Flow::Send);
+        if let Overlay::Send(stage) = &mut self.overlay
+            && let Stage::Form(f) = stage.as_mut()
+        {
+            f.to = draft.to;
+            f.amount = draft.amount;
+            f.memo = draft.memo;
+            f.inspect_due = Some(self.now);
+            self.toast(
+                Level::Info,
+                "the agent filled in the send form: review it, then Enter for the dry run",
+            );
         }
     }
 
@@ -440,7 +531,8 @@ impl App {
                 }
                 self.info = Some(*info);
                 self.fix_selection();
-                if self.tab == Tab::Addresses || self.modal == Some(Modal::Qr) {
+                if self.tab == Tab::Addresses || matches!(self.overlay, Overlay::Receive(Modal::Qr))
+                {
                     self.want_address();
                 }
                 // Open the log stream on first contact, and again after it
@@ -453,10 +545,41 @@ impl App {
             }
             Event::Log { generation, entry } => self.logs.push(generation, *entry),
             Event::LogsEnded { generation, error } => self.logs.ended(generation, error),
-            Event::Send { id, update } => self.on_send_update(id, update),
-            Event::Inspected { address, result } => self.on_inspected(address, result),
-            Event::ScanProgress(p) => self.on_scan_progress(p),
-            Event::Scanned(r) => self.on_scanned(r),
+            Event::Send { id, update } => {
+                if id == self.send_id
+                    && let Overlay::Send(stage) = std::mem::take(&mut self.overlay)
+                {
+                    let (next, effects) = stage.on_update(update, self.now);
+                    self.overlay = Overlay::Send(Box::new(next));
+                    self.apply_send_effects(effects);
+                }
+            }
+            Event::Inspected {
+                id,
+                address,
+                result,
+            } => {
+                if id == self.send_id
+                    && let Overlay::Send(stage) = &mut self.overlay
+                {
+                    stage.on_inspected(address, result);
+                }
+            }
+            Event::ScanProgress { id, fragments } => {
+                if id == self.send_id
+                    && let Overlay::Send(stage) = &mut self.overlay
+                {
+                    stage.on_scan_progress(fragments);
+                }
+            }
+            Event::Scanned { id, result } => {
+                if id == self.send_id
+                    && let Overlay::Send(stage) = &mut self.overlay
+                {
+                    let effects = stage.on_scanned(result);
+                    self.apply_send_effects(effects);
+                }
+            }
             Event::AgentReply(r) => self.on_agent_reply(r),
             Event::Events(mode) => self.events = mode,
             Event::Address {
@@ -480,11 +603,13 @@ impl App {
                     self.addr_view = AddrView::Unified;
                     self.toast(Level::Good, format!("new address for {key_id}"));
                     // A new address is for handing out: show its code.
-                    self.modal = Some(Modal::Qr);
+                    self.overlay = Overlay::Receive(Modal::Qr);
                     self.want_address();
                 }
                 Err(e) => {
-                    if let Some(Modal::NewAddress { busy, error, .. }) = &mut self.modal {
+                    if let Overlay::Receive(Modal::NewAddress { busy, error, .. }) =
+                        &mut self.overlay
+                    {
                         *busy = false;
                         *error = Some(e);
                     } else {
@@ -584,10 +709,10 @@ impl App {
 
     /// Keys while a receive overlay is open.
     fn on_modal_key(&mut self, k: KeyEvent) {
-        match self.modal.as_mut() {
-            Some(Modal::Qr) => match k.code {
+        match &mut self.overlay {
+            Overlay::Receive(Modal::Qr) => match k.code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('r') => {
-                    self.modal = None;
+                    self.overlay = Overlay::None;
                 }
                 KeyCode::Char('c') => self.copy_address(),
                 KeyCode::Char('p') => {
@@ -596,28 +721,38 @@ impl App {
                 }
                 _ => {}
             },
-            Some(Modal::NewAddress { label, busy, error }) => {
+            Overlay::Receive(Modal::NewAddress {
+                label,
+                busy,
+                error: _,
+            }) => {
                 if *busy {
                     return;
                 }
                 match k.code {
-                    KeyCode::Esc => self.modal = None,
+                    KeyCode::Esc => self.overlay = Overlay::None,
                     KeyCode::Enter => {
                         let label = label.trim().to_string();
-                        *busy = true;
-                        *error = None;
                         if let Some(key_id) = self.can_receive() {
+                            if let Overlay::Receive(Modal::NewAddress { busy, error, .. }) =
+                                &mut self.overlay
+                            {
+                                *busy = true;
+                                *error = None;
+                            }
                             self.act(Action::NewAddress { key_id, label });
                         }
                     }
                     KeyCode::Backspace => {
                         label.pop();
                     }
-                    KeyCode::Char(c) if label.chars().count() < MAX_LABEL => label.push(c),
+                    KeyCode::Char(c) => {
+                        push_char(label, c, MAX_LABEL);
+                    }
                     _ => {}
                 }
             }
-            None => {}
+            _ => {}
         }
     }
 
@@ -683,7 +818,7 @@ impl App {
     /// Keys while the agent bar has focus.
     fn on_agent_key(&mut self, k: KeyEvent) {
         match k.code {
-            KeyCode::Esc => self.agent.focused = false,
+            KeyCode::Esc => self.overlay = Overlay::None,
             KeyCode::Enter if !self.agent.busy && !self.agent.input.trim().is_empty() => {
                 let text = std::mem::take(&mut self.agent.input).trim().to_string();
                 self.agent.push(Speaker::User, text);
@@ -697,8 +832,8 @@ impl App {
             KeyCode::Backspace => {
                 self.agent.input.pop();
             }
-            KeyCode::Char(c) if self.agent.input.chars().count() < MAX_INPUT => {
-                self.agent.input.push(c)
+            KeyCode::Char(c) => {
+                push_char(&mut self.agent.input, c, MAX_INPUT);
             }
             _ => {}
         }
@@ -723,32 +858,29 @@ impl App {
     pub fn on_tick(&mut self, now: Instant) {
         self.now = now;
         self.toasts.retain(|t| t.until > now);
-        self.on_send_tick(now);
+        let send_id = self.send_id;
+        if let Overlay::Send(stage) = &mut self.overlay {
+            let effects = stage.on_tick(now, send_id);
+            self.apply_send_effects(effects);
+        }
     }
 
     pub fn on_paste(&mut self, text: &str) {
-        if self.send.is_some() {
-            return self.on_send_paste(text);
-        }
-        if self.agent.focused {
-            for c in text.chars().filter(|c| !c.is_control()) {
-                if self.agent.input.chars().count() >= MAX_INPUT {
-                    break;
-                }
-                self.agent.input.push(c);
+        let now = self.now;
+        match &mut self.overlay {
+            Overlay::Send(stage) => {
+                let effects = stage.on_paste(text, now);
+                self.apply_send_effects(effects);
             }
-            return;
-        }
-        if let Some(Modal::NewAddress {
-            label, busy: false, ..
-        }) = &mut self.modal
-        {
-            for c in text.chars().filter(|c| !c.is_control()) {
-                if label.chars().count() >= MAX_LABEL {
-                    break;
-                }
-                label.push(c);
+            Overlay::Agent => {
+                paste_single_line(&mut self.agent.input, text, MAX_INPUT);
             }
+            Overlay::Receive(Modal::NewAddress {
+                label, busy: false, ..
+            }) => {
+                paste_single_line(label, text, MAX_LABEL);
+            }
+            _ => {}
         }
     }
 
@@ -758,37 +890,44 @@ impl App {
             self.quit = true;
             return;
         }
-        if self.help {
-            // Any key closes the help overlay; `q` still quits.
-            self.help = false;
-            if k.code == KeyCode::Char('q') {
-                self.quit = true;
+        match &self.overlay {
+            Overlay::Help => {
+                // Any key closes the help overlay; `q` still quits.
+                self.overlay = Overlay::None;
+                if k.code == KeyCode::Char('q') {
+                    self.quit = true;
+                }
+                return;
             }
-            return;
-        }
-        if self.send.is_some() {
-            self.on_send_key(k);
-            return;
-        }
-        if self.agent.focused {
-            self.on_agent_key(k);
-            return;
-        }
-        if self.modal.is_some() {
-            self.on_modal_key(k);
-            return;
+            Overlay::Send(_) => {
+                if let Overlay::Send(stage) = std::mem::take(&mut self.overlay) {
+                    let (next, effects) = stage.on_key(k, self.now, &mut self.send_id);
+                    self.overlay = next.map_or(Overlay::None, |s| Overlay::Send(Box::new(s)));
+                    self.apply_send_effects(effects);
+                }
+                return;
+            }
+            Overlay::Agent => {
+                self.on_agent_key(k);
+                return;
+            }
+            Overlay::Receive(_) => {
+                self.on_modal_key(k);
+                return;
+            }
+            Overlay::None => {}
         }
         match k.code {
             KeyCode::Char('q') => self.quit = true,
-            KeyCode::Char('/') => self.agent.focused = true,
+            KeyCode::Char('/') => self.overlay = Overlay::Agent,
             KeyCode::Char('s') => self.open_send(Flow::Send),
             KeyCode::Char('S') => self.open_send(Flow::Shield),
             KeyCode::Char('r') if self.can_receive().is_some() => {
-                self.modal = Some(Modal::Qr);
+                self.overlay = Overlay::Receive(Modal::Qr);
                 self.want_address();
             }
             KeyCode::Char('n') if self.can_receive().is_some() => {
-                self.modal = Some(Modal::NewAddress {
+                self.overlay = Overlay::Receive(Modal::NewAddress {
                     label: String::new(),
                     busy: false,
                     error: None,
@@ -808,7 +947,7 @@ impl App {
                 self.logs.audit = !self.logs.audit;
                 self.start_logs();
             }
-            KeyCode::Char('?') => self.help = true,
+            KeyCode::Char('?') => self.overlay = Overlay::Help,
             KeyCode::Tab => self.move_selection(1),
             KeyCode::BackTab => self.move_selection(-1),
             KeyCode::Char('R') => self.act(Action::Refresh),
@@ -921,9 +1060,9 @@ pub(crate) mod tests {
     fn keys_quit_help_and_refresh() {
         let mut app = App::new(Duration::from_secs(2));
         press(&mut app, KeyCode::Char('?'));
-        assert!(app.help);
+        assert!(app.is_help());
         press(&mut app, KeyCode::Char('x'));
-        assert!(!app.help && !app.quit, "any key closes help");
+        assert!(!app.is_help() && !app.quit, "any key closes help");
         press(&mut app, KeyCode::Char('R'));
         assert_eq!(app.take_actions(), vec![Action::Refresh]);
         assert!(app.take_actions().is_empty());

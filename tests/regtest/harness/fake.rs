@@ -1,18 +1,11 @@
 //! Shared setup for the scenarios that run against the in-process fake
-//! `zakurad` (`gyges_chain::testing::FakeNode`), plus the wallet and
-//! `gyges` polling helpers they and the real-node scenarios have in common.
+//! `zakurad` (`gyges_chain::testing::FakeNode`).
 
 use std::path::PathBuf;
-use std::time::Duration;
 
 use gyges_chain::testing::{FakeNode, regtest_params};
-use transparent::address::TransparentAddress;
-use zcash_client_backend::data_api::WalletRead as _;
 
-use crate::{Fixture, poll_until, sync_wait_within};
-
-/// The passphrase [`synced_key`] protects key `main` with.
-pub const PASSPHRASE: &str = "correct-horse-battery-staple-7731";
+use crate::{Fixture, PASSPHRASE, transparent_receivers, wait_spendable};
 
 /// The fake node on a runtime whose worker threads keep serving while the
 /// test thread drives the binaries.
@@ -58,100 +51,18 @@ pub fn synced_key(blocks: u32, config: &str) -> (FakeNodeHandle, Fixture, PathBu
     fx.gyges(&["key", "init", "--id", "main", "--json"])
         .env("GYGES_PASSPHRASE_FILE", &pw)
         .ok();
-    wait_spendable(&fx);
+    wait_spendable(&fx, "main");
     (n, fx, pw)
 }
 
-/// Pay `zats` to one of `main`'s transparent receivers, confirm it and wait
+/// Pay `zats` to one of `key`'s transparent receivers, confirm it and wait
 /// until the key has scanned it.
-pub fn fund_transparent(n: &FakeNodeHandle, fx: &Fixture, zats: u64) {
-    let receiver = transparent_receivers(fx, "main")
+pub fn fund_transparent(n: &FakeNodeHandle, fx: &Fixture, key: &str, zats: u64) {
+    let receiver = transparent_receivers(fx, key)
         .into_iter()
         .next()
         .expect("a transparent receiver");
     n.node.mine_with_payments(&[(receiver, zats)]);
     n.node.mine(1);
-    wait_spendable(fx);
-}
-
-/// The transparent receivers the key's wallet watches (the gap-limit set),
-/// read from its wallet (the daemon holds no lock on the file; the read is
-/// one SQLite query).
-pub fn transparent_receivers(fx: &Fixture, key_id: &str) -> Vec<TransparentAddress> {
-    let path = fx.key_dir(key_id).join("wallet.sqlite");
-    let db = zcash_client_sqlite::WalletDb::for_path(
-        &path,
-        gyges_core::Network::Regtest.consensus_params(),
-        zcash_client_sqlite::util::SystemClock,
-        rand::rand_core::UnwrapErr(rand::rngs::SysRng),
-    )
-    .unwrap()
-    .with_transparent_ledger_mode(
-        zcash_client_backend::data_api::transparent_ledger::TransparentLedgerMode::Public,
-    );
-    let account = db.get_account_ids().unwrap()[0];
-    db.get_transparent_receivers(account, false, false)
-        .unwrap()
-        .keys()
-        .copied()
-        .collect()
-}
-
-/// `gyges -k main sync wait --timeout 60s`, which must succeed.
-pub fn wait_spendable(fx: &Fixture) {
-    sync_wait_within(fx, "main", "60s", &[]);
-}
-
-/// Spendable zatoshis of one pool in a `balance --json`, `None` when the
-/// pool or its (zero, so omitted) spendable value is absent.
-pub fn pool_spendable(balance: &serde_json::Value, pool: &str) -> Option<u64> {
-    balance["pools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["pool"] == pool)
-        .and_then(|p| p["spendable"].as_str())
-        .map(|s| s.parse().unwrap())
-}
-
-/// The ZIP 320 row for `step1` in `tx sessions --include-finished --json`
-/// for key `main`, `Null` when there is none.
-pub fn tex_row(fx: &Fixture, step1: &str) -> serde_json::Value {
-    let v = fx
-        .gyges(&[
-            "-k",
-            "main",
-            "tx",
-            "sessions",
-            "--include-finished",
-            "--json",
-        ])
-        .ok()
-        .json();
-    v["tex_transfers"]
-        .as_array()
-        .and_then(|rows| rows.iter().find(|r| r["step1_txid"] == step1))
-        .cloned()
-        .unwrap_or_default()
-}
-
-/// Poll [`tex_row`] every 200ms for up to 90s until the row for `step1` is
-/// in `state` (a `TEX_STATE_*` name).
-pub fn wait_tex_state(fx: &Fixture, step1: &str, state: &str) -> serde_json::Value {
-    let mut last = serde_json::Value::Null;
-    poll_until(
-        Duration::from_secs(90),
-        Duration::from_millis(200),
-        &format!("row never reached {state}"),
-        || {
-            let row = tex_row(fx, step1);
-            if row["state"] == state {
-                return Ok(row);
-            }
-            if !row.is_null() {
-                last = row;
-            }
-            Err(format!("last {last}"))
-        },
-    )
+    wait_spendable(fx, key);
 }

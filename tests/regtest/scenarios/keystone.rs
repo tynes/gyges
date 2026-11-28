@@ -10,8 +10,8 @@
 
 use gyges_core::keystone::emulator;
 use gyges_regtest::{
-    FakeNodeHandle, Fixture, SPEND_CONFIG, burn_t_address, keystone_device, keystone_export,
-    pool_spendable, sync_wait_within, transparent_receivers,
+    FakeNodeHandle, Fixture, SPEND_CONFIG, burn_t_address, fund_transparent, keystone_device,
+    keystone_export, pool_spendable, wait_spendable,
 };
 
 /// The `ur:` lines of some output.
@@ -62,11 +62,8 @@ fn keystone_signing_through_the_binaries() {
     fx.gyges(&["key", "import-keystone", "--id", "ks", "--birthday", "1"])
         .stdin(keystone_export(Some("13.2.0")))
         .ok();
-    sync_wait_within(&fx, "ks", "60s", &[]);
-    let receiver = transparent_receivers(&fx, "ks")[0];
-    n.node.mine_with_payments(&[(receiver, 300_000_000)]);
-    n.node.mine(1);
-    sync_wait_within(&fx, "ks", "60s", &[]);
+    wait_spendable(&fx, "ks");
+    fund_transparent(&n, &fx, "ks", 300_000_000);
 
     // Shield without a terminal: the frames on stdout, exit 4, the session
     // left open.
@@ -107,7 +104,7 @@ fn keystone_signing_through_the_binaries() {
     assert!(is_txid(run.stdout.trim()), "{run:?}");
     // One block past the shield's, so its note is under the anchor.
     n.node.mine(2);
-    sync_wait_within(&fx, "ks", "60s", &[]);
+    wait_spendable(&fx, "ks");
     let b = fx.gyges(&["-k", "ks", "balance", "--json"]).ok().json();
     assert!(
         pool_spendable(&b, "POOL_IRONWOOD").unwrap_or(0) > 299_000_000,
@@ -137,7 +134,7 @@ fn keystone_signing_through_the_binaries() {
 
     // One block past the transaction's, so its notes are under the anchor.
     n.node.mine(2);
-    sync_wait_within(&fx, "ks", "60s", &[]);
+    wait_spendable(&fx, "ks");
 
     // An aborted session cannot be completed.
     let run = send("0.1").code(4);
