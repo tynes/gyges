@@ -20,7 +20,7 @@
 
 use std::sync::Arc;
 
-use gyges_core::db::sessions::{self, Protocol, SessionRow, SessionState};
+use gyges_core::db::sessions::{self, SessionKind, SessionRow, SessionState};
 use gyges_core::pczt_io::{self, Inspection, Role, Tags};
 use gyges_core::tx::{self as core_tx, Expected, TxError};
 use gyges_proto::v1::{
@@ -36,12 +36,13 @@ use tokio::sync::mpsc;
 use tonic::Status;
 use zcash_protocol::consensus::BlockHeight;
 
-use crate::broadcast::{self, broadcast_route, connected_chain};
+use crate::broadcast::{self, VerifyOutcome, broadcast_route, connected_chain};
 use crate::conn::ConnInfo;
+use crate::convert::{proto_network, proto_pool, proto_proposal};
 use crate::errors::{ForKey, tx_error};
-use crate::keys::{AUDIT_TARGET, proto_pool};
-use crate::service::{DaemonState, invalid, proto_network, unix_now};
-use crate::tx::{self, Purpose, obtain_key, proto_proposal};
+use crate::keys::AUDIT_TARGET;
+use crate::service::{DaemonState, invalid, unix_now};
+use crate::tx::{self, Purpose, obtain_key};
 use crate::{blocking, wallet_rpc, with_wallet};
 
 /// The server-streaming response type for `SignPczt`.
@@ -183,13 +184,15 @@ pub(crate) async fn create_pczt(
         let proposal = core_tx::propose_send(
             wallet,
             &params,
-            account,
-            &spend_pools,
-            &to,
-            amount,
-            memo,
-            min_confirmations,
-            &inputs,
+            &core_tx::SendRequest {
+                account,
+                spend_pools: &spend_pools,
+                to: &to,
+                amount,
+                memo,
+                min_confirmations,
+                inputs: &inputs,
+            },
         )?;
         if core_tx::is_two_step(&proposal) {
             return Err(TxError::InvalidArgument(
@@ -210,14 +213,14 @@ pub(crate) async fn create_pczt(
                 session_id: session_id.clone(),
             },
         );
-        let bytes = pczt_io::serialize(pczt)?;
+        let bytes = pczt_io::serialize(pczt).map_err(|e| TxError::Internal(e.to_string()))?;
         let proto = proto_proposal(&summary);
         let now = unix_now();
         sessions::insert(
             wallet,
             &SessionRow {
                 session_id: session_id.clone(),
-                protocol: Protocol::File,
+                kind: SessionKind::File,
                 state: SessionState::AwaitingSignature,
                 created_at: now,
                 expires_at: now.saturating_add(ttl),
@@ -225,9 +228,9 @@ pub(crate) async fn create_pczt(
                 expected: expected.to_json(),
                 txid: None,
                 last_error: None,
-                keystone: None,
             },
-        )?;
+        )
+        .map_err(|e| TxError::Internal(e.to_string()))?;
         Ok((proto, bytes, session_id))
     })
     .await
@@ -274,7 +277,7 @@ pub(crate) async fn prove_pczt(
     let t0 = std::time::Instant::now();
     let bytes = blocking(move || {
         let pczt = core_tx::prove(pczt, &provers)?;
-        pczt_io::serialize(pczt)
+        pczt_io::serialize(pczt).map_err(|e| TxError::Internal(e.to_string()))
     })
     .await
     .for_key(&key_id)?;
@@ -318,7 +321,7 @@ pub(crate) fn sign_pczt(
             let bytes = blocking(move || {
                 let wallet = key.wallet();
                 let signed = core_tx::sign(wallet.as_deref(), pczt, &usk, &signer)?;
-                pczt_io::serialize(signed)
+                pczt_io::serialize(signed).map_err(|e| TxError::Internal(e.to_string()))
             })
             .await
             .for_key(&key_id)?;
@@ -410,41 +413,47 @@ pub(crate) async fn broadcast_pczt(
         .into_status());
     }
 
-    // The approved proposal, from the key's own table.
+    // Session lookup, proposal verification (Q-K7), and extract/store under one
+    // wallet lock.
     let session_id = tags.session_id.clone();
     let sid = session_id.clone();
-    let row = wallet_rpc(&key, move |w| Ok(sessions::get(w, &sid)?)).await?;
-    let Some(row) = row else {
-        return Err(typed(
-            ErrorReason::SessionNotFound,
-            "this daemon holds no proposal for the PCZT's session; it was created by another daemon, or the wallet was restored since"
-                .into(),
-        )
-        .with_session(&session_id)
-        .into_status());
-    };
-    if row.state == SessionState::Broadcast {
-        return Err(typed(
-            ErrorReason::InvalidArgument,
-            format!(
-                "this PCZT was already broadcast as {}",
-                row.txid
-                    .map(|t| gyges_chain::display_hash(&t))
-                    .unwrap_or_default()
-            ),
-        )
-        .with_session(&session_id)
-        .into_status());
-    }
-    let expected = Expected::from_json(&row.expected).for_key(&key_id)?;
-
-    // Verifier (Q-K7), then extract, record and broadcast.
-    let pczt = broadcast::verified(&state, &key, pczt, expected)
-        .await?
-        .for_key(&key_id)?;
+    let params = state.registry.params();
     let provers = state.provers.clone();
-    let (txid, raw) =
-        wallet_rpc(&key, move |w| core_tx::extract_and_store(w, pczt, &provers)).await?;
+    let kid = key_id.clone();
+    let (txid, raw) = wallet_rpc(&key, move |w| -> Result<_, Status> {
+        let row = sessions::get(w, &sid).for_key(&kid)?;
+        let Some(row) = row else {
+            return Err(GygesError::new(
+                ErrorReason::SessionNotFound,
+                "this daemon holds no proposal for the PCZT's session; it was created by another daemon, or the wallet was restored since",
+            )
+            .with_key(&kid)
+            .with_session(&sid)
+            .into_status());
+        };
+        if row.state == SessionState::Broadcast {
+            return Err(GygesError::new(
+                ErrorReason::InvalidArgument,
+                format!(
+                    "this PCZT was already broadcast as {}",
+                    row.txid
+                        .map(|t| gyges_chain::display_hash(&t))
+                        .unwrap_or_default()
+                ),
+            )
+            .with_key(&kid)
+            .with_session(&sid)
+            .into_status());
+        }
+        let expected = Expected::from_json(&row.expected).for_key(&kid)?;
+        let verified = match broadcast::verify_in_wallet(&params, w, pczt, &expected).for_key(&kid)?
+        {
+            VerifyOutcome::Verified(p) => *p,
+            VerifyOutcome::Rejected(e) => return Err(tx_error(e, &kid).into_status()),
+        };
+        core_tx::extract_and_store(w, verified, &provers).for_key(&kid)
+    })
+    .await?;
     broadcast::broadcast(&state, &key, &chain, &route, raw, txid, Some(&session_id)).await?;
     Ok(BroadcastPcztResponse {
         txid: txid.to_string(),

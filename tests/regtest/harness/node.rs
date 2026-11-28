@@ -29,8 +29,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::process::{
-    KeptDir, download_verified, env_bin, free_port, kill, log_tail, move_into_place,
-    regtest_bin_dir, spawn_logged, untar, wait_or_kill, wait_ready,
+    KeptDir, ensure_pinned_binary, env_bin, free_port, kill, log_tail, regtest_bin_dir,
+    spawn_logged, wait_or_kill, wait_ready,
 };
 
 /// `tests/regtest/versions.toml`.
@@ -92,38 +92,26 @@ fn download_pinned() -> anyhow::Result<PathBuf> {
         .get(&platform)
         .with_context(|| format!("versions.toml has no sha256 for {platform}"))?;
     let dir = regtest_bin_dir().join(format!("zakurad-{}-{platform}", v.tag));
-    let bin = dir.join("bin/zakurad");
-    if bin.is_file() {
-        return Ok(bin);
-    }
-    if dir.exists() {
-        // The directory without its binary: an interrupted earlier run, or a
-        // CI cache that kept the tree but trimmed the file. `rename` below
-        // cannot replace a non-empty directory, so clear it first.
-        eprintln!("removing incomplete {}", dir.display());
-        fs::remove_dir_all(&dir).with_context(|| format!("remove incomplete {}", dir.display()))?;
-    }
-    fs::create_dir_all(regtest_bin_dir())?;
     let archive = format!("zakurad-{}-{platform}.tar.gz", v.tag);
     let url = format!(
         "https://github.com/zakura-core/zakura/releases/download/{}/{archive}",
         v.tag
     );
-    let tmp = regtest_bin_dir().join(format!("{archive}.{}.part", std::process::id()));
-    download_verified(&url, &tmp, expected)?;
-    let staging = regtest_bin_dir().join(format!(
-        "{}.{}.extract",
-        dir.file_name().unwrap().to_string_lossy(),
-        std::process::id()
-    ));
-    fs::create_dir_all(&staging)?;
-    untar(&tmp, &staging)?;
-    let _ = fs::remove_file(&tmp);
-    if !staging.join("bin/zakurad").is_file() {
-        bail!("{archive} has no bin/zakurad");
-    }
-    move_into_place(&staging, &dir, &bin)?;
-    Ok(bin)
+    ensure_pinned_binary(
+        &dir,
+        "bin/zakurad",
+        &archive,
+        &url,
+        expected,
+        |work, staging| {
+            for entry in fs::read_dir(work)? {
+                let entry = entry?;
+                let dest = staging.join(entry.file_name());
+                fs::rename(entry.path(), dest)?;
+            }
+            Ok(())
+        },
+    )
 }
 
 /// How to run the node.

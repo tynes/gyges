@@ -18,12 +18,14 @@ mod addresses;
 mod agent;
 mod app;
 mod endpoints;
+mod input;
 mod lists;
 mod logs;
 mod notify;
 mod poll;
 mod send;
 mod send_task;
+mod send_ui;
 mod tasks;
 mod ui;
 
@@ -189,7 +191,7 @@ impl Effects {
                     t.abort();
                 }
             }
-            Action::Inspect(address) => tasks::inspect(&self.ctx, &self.tx, address),
+            Action::Inspect { id, address } => tasks::inspect(&self.ctx, &self.tx, id, address),
             Action::DryRun { id, spec } => send_task::dry_run(&self.ctx, &self.tx, id, spec),
             Action::Execute { id, spec } => {
                 self.send_reply = Some(send_task::execute(&self.ctx, &self.tx, id, spec));
@@ -199,11 +201,15 @@ impl Effects {
                     let _ = r.send(reply);
                 }
             }
-            Action::ScanCamera { answer, request } => {
+            Action::ScanCamera {
+                id,
+                answer,
+                request,
+            } => {
                 self.stop_scan();
                 let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 self.scan_stop = Some(stop.clone());
-                send_task::scan(&self.tx, answer, request, stop);
+                send_task::scan(&self.tx, id, answer, request, stop);
             }
             Action::StopScan => self.stop_scan(),
             Action::Ask(request) => {

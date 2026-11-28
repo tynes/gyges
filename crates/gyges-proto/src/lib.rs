@@ -208,15 +208,35 @@ pub mod uds {
 
     /// Open one connection to the socket and close it again, returning the
     /// `io::Error` the kernel gave (`NotFound` for a missing socket file,
-    /// `ConnectionRefused` for a stale one with no listener).
+    /// `ConnectionRefused` for a stale one with no listener). Reserved for
+    /// daemon start/stop readiness polling.
     pub async fn probe(path: impl AsRef<Path>) -> std::io::Result<()> {
         UnixStream::connect(path.as_ref()).await.map(drop)
     }
 
-    /// [`probe`] followed by [`connect_lazy`].
+    /// Connect eagerly to `path` with a single `UnixStream` handshake (no
+    /// probe-and-drop connection). If the channel later needs to reconnect,
+    /// the connector opens a fresh `UnixStream` to `path`.
     pub async fn connect(path: impl AsRef<Path>) -> Result<Channel, ConnectError> {
-        probe(&path).await.map_err(ConnectError::Io)?;
-        connect_lazy(path).map_err(ConnectError::Transport)
+        let path: PathBuf = path.as_ref().to_path_buf();
+        let initial = UnixStream::connect(&path).await.map_err(ConnectError::Io)?;
+        let initial = std::sync::Arc::new(std::sync::Mutex::new(Some(initial)));
+        let endpoint =
+            Endpoint::try_from("http://gygesd.invalid").map_err(ConnectError::Transport)?;
+        endpoint
+            .connect_with_connector(service_fn(move |_: Uri| {
+                let path = path.clone();
+                let initial = initial.clone();
+                async move {
+                    let cached = initial.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    match cached {
+                        Some(stream) => Ok(TokioIo::new(stream)),
+                        None => UnixStream::connect(path).await.map(TokioIo::new),
+                    }
+                }
+            }))
+            .await
+            .map_err(ConnectError::Transport)
     }
 
     /// Why [`connect`] failed.

@@ -12,7 +12,6 @@
 use gyges_chain::{ChainBackend, ChainError};
 use zcash_client_backend::data_api::AccountBirthday;
 use zcash_client_backend::data_api::chain::ChainState;
-use zcash_client_backend::proto::compact_formats::CompactBlock;
 use zcash_primitives::block::BlockHash;
 use zcash_protocol::consensus::BlockHeight;
 
@@ -100,6 +99,7 @@ pub async fn resolve(
     requested: Option<u32>,
 ) -> Result<ResolvedBirthday, BirthdayError> {
     let sapling = network.sapling_activation_height();
+    let mut cached_bounds = None;
     let height = match requested {
         Some(h) => h,
         None => {
@@ -110,22 +110,23 @@ pub async fn resolve(
                 .node_bounds()
                 .await?;
             ensure_synced(network, &bounds)?;
-            u32::from(bounds.tip_height)
+            let tip = u32::from(bounds.tip_height);
+            cached_bounds = Some(bounds);
+            tip
         }
     }
     .max(sapling);
     let prior = height - 1;
 
     if prior < sapling {
-        // Empty trees by definition, so no tree state is needed. The blocks
-        // from `height` up still are: a connected node that has pruned them
-        // makes this a restore below its window like any other (consent, the
-        // fallback endpoint, the best-effort warning). A node that does not
-        // answer leaves that to the scheduler, so a restore at the default
-        // birthday still works offline.
-        if let Some(c) = chain
-            && let Ok(bounds) = c.node_bounds().await
-        {
+        let bounds = match cached_bounds {
+            Some(b) => Some(b),
+            None => match chain {
+                Some(c) => c.node_bounds().await.ok(),
+                None => None,
+            },
+        };
+        if let Some(bounds) = bounds {
             let retained_from = u32::from(bounds.retained_from);
             if height < retained_from {
                 return Err(BirthdayError::BelowRetention {
@@ -135,9 +136,6 @@ pub async fn resolve(
             }
             ensure_synced(network, &bounds)?;
         }
-        // The scanner only checks continuity between blocks it has scanned
-        // itself, so the hash is informational; take the real one when a node
-        // is at hand and zeros otherwise.
         let hash = match chain {
             Some(c) => c
                 .block_hash(BlockHeight::from_u32(prior))
@@ -156,7 +154,10 @@ pub async fn resolve(
     let chain = chain.ok_or(BirthdayError::NodeRequired(
         "fetch the tree state at the birthday",
     ))?;
-    let bounds = chain.node_bounds().await?;
+    let bounds = match cached_bounds {
+        Some(b) => b,
+        None => chain.node_bounds().await?,
+    };
     let tip = u32::from(bounds.tip_height);
     if height > tip + 1 {
         return Err(BirthdayError::AboveTip { height, tip });
@@ -232,137 +233,10 @@ pub async fn resolve_from_fallback(
     })
 }
 
-/// A node that answers from a fixed tip and empty trees, for tests of the
-/// code above `ChainBackend`.
-#[derive(Clone, Debug)]
-pub struct FixedChain {
-    pub tip: u32,
-    pub retained_from: u32,
-    /// `getblockchaininfo.estimatedheight`; `None` reports none.
-    pub estimated: Option<u32>,
-}
-
-impl FixedChain {
-    fn bounds(&self) -> gyges_chain::NodeBounds {
-        gyges_chain::NodeBounds {
-            tip_height: BlockHeight::from_u32(self.tip),
-            tip_hash: [0xaa; 32],
-            retained_from: BlockHeight::from_u32(self.retained_from),
-            estimated_height: self.estimated.map(BlockHeight::from_u32),
-        }
-    }
-}
-
-impl ChainBackend for FixedChain {
-    fn source(&self) -> gyges_chain::Source {
-        gyges_chain::Source::Node
-    }
-
-    fn subtree_roots(
-        &self,
-        _pool: zcash_protocol::ShieldedPool,
-        _start_index: u32,
-        _max_entries: u32,
-    ) -> gyges_chain::BoxFuture<'_, Result<Vec<gyges_chain::SubtreeRoot>, ChainError>> {
-        Box::pin(async move { Ok(Vec::new()) })
-    }
-
-    fn node_bounds(
-        &self,
-    ) -> gyges_chain::BoxFuture<'_, Result<gyges_chain::NodeBounds, ChainError>> {
-        Box::pin(async move { Ok(self.bounds()) })
-    }
-
-    fn status(&self) -> gyges_chain::NodeStatus {
-        gyges_chain::NodeStatus {
-            connected: true,
-            bounds: Some(self.bounds()),
-            pruned: self.retained_from > 0,
-            last_error: String::new(),
-            last_polled: Some(std::time::SystemTime::now()),
-            warning: String::new(),
-        }
-    }
-
-    fn block_hash(
-        &self,
-        height: BlockHeight,
-    ) -> gyges_chain::BoxFuture<'_, Result<[u8; 32], ChainError>> {
-        Box::pin(async move {
-            if u32::from(height) > self.tip {
-                return Err(ChainError::BlockUnavailable { height });
-            }
-            let mut hash = [0xaa; 32];
-            hash[..4].copy_from_slice(&u32::from(height).to_le_bytes());
-            Ok(hash)
-        })
-    }
-
-    fn compact_blocks(
-        &self,
-        range: std::ops::Range<BlockHeight>,
-    ) -> gyges_chain::BoxFuture<'_, Result<Vec<CompactBlock>, ChainError>> {
-        Box::pin(async move {
-            let mut out = Vec::new();
-            for h in u32::from(range.start)..u32::from(range.end) {
-                if h < self.retained_from || h > self.tip {
-                    return Err(ChainError::BlockUnavailable {
-                        height: BlockHeight::from_u32(h),
-                    });
-                }
-                let hash = |x: u32| {
-                    let mut b = [0xaa; 32];
-                    b[..4].copy_from_slice(&x.to_le_bytes());
-                    b.to_vec()
-                };
-                out.push(CompactBlock {
-                    height: u64::from(h),
-                    hash: hash(h),
-                    prev_hash: hash(h.wrapping_sub(1)),
-                    ..Default::default()
-                });
-            }
-            Ok(out)
-        })
-    }
-
-    fn transaction_status(
-        &self,
-        _txid: [u8; 32],
-    ) -> gyges_chain::BoxFuture<'_, Result<gyges_chain::TxStatus, ChainError>> {
-        Box::pin(async move { Ok(gyges_chain::TxStatus::Unknown) })
-    }
-
-    fn send_raw_transaction(
-        &self,
-        _raw: Vec<u8>,
-    ) -> gyges_chain::BoxFuture<'_, Result<(), ChainError>> {
-        Box::pin(async move {
-            Err(ChainError::Rejected(
-                "the fixed test chain accepts no transactions".into(),
-            ))
-        })
-    }
-
-    fn chain_state(
-        &self,
-        height: BlockHeight,
-    ) -> gyges_chain::BoxFuture<'_, Result<ChainState, ChainError>> {
-        Box::pin(async move {
-            if u32::from(height) < self.retained_from {
-                return Err(ChainError::TreeStateUnavailable {
-                    height,
-                    retained_from: BlockHeight::from_u32(self.retained_from),
-                });
-            }
-            Ok(ChainState::empty(height, BlockHash([0xbb; 32])))
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::FixedChain;
 
     #[tokio::test]
     async fn pre_sapling_birthdays_need_no_node() {

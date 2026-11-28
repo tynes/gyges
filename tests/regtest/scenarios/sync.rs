@@ -99,9 +99,7 @@ fn sync_wait_times_out_with_exit_7_when_the_node_is_down() {
     let mut fx = Fixture::new("regtest");
     fx.write_config(FAST_CONFIG);
     // A port nobody listens on.
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", l.local_addr().unwrap());
-    drop(l);
+    let url = format!("http://127.0.0.1:{}", gyges_regtest::free_port());
     fx.start_daemon(&["--zakura-rpc", &url]).unwrap();
     let pw = fx.passphrase_file("pw");
     fx.gyges(&["key", "restore", "--id", "r", "--stdin", "--json"])

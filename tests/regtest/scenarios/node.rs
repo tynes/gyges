@@ -11,8 +11,8 @@ use std::time::Duration;
 use gyges_chain::{ChainBackend as _, ChainError, ZakuraRpcBackend};
 use gyges_regtest::{
     BURN_MINER_ADDRESS, Fixture, NODE_CONFIG, Node, NodeOpts, PASSPHRASE, Run, balance,
-    funded_wallet, funded_wallet_with, parse_tex_txids, poll_until, regtest, send, shield,
-    spendable, start_daemon, sweep_logs, sync_wait, sync_wait_within, test_key_miner,
+    funded_wallet, funded_wallet_with, node_with_mature_coinbases, parse_tex_txids, poll_until,
+    regtest, send, shield, spendable, start_daemon, sweep_logs, sync_wait, sync_wait_within,
     test_key_transparent, test_key_transparent_address, tex_row, wait_balance, wait_for_txid,
     wait_tex_state,
 };
@@ -42,7 +42,7 @@ fn tex_txids(fx: &Fixture, run: &Run) -> (String, String) {
     } else {
         // The queue re-offers step 2 within a second, so the row may already
         // have moved on; this is for the record only.
-        let row = tex_row(fx, &s1);
+        let row = tex_row(fx, "main", &s1);
         eprintln!(
             "step 2 was not taken on the first attempt: state {} error {}",
             row["state"], row["last_error"]
@@ -79,19 +79,6 @@ fn ensure_mined(node: &Node, txid: &str, raw: &str) -> u32 {
         node.mine(1);
     }
     node.mined_height(txid).expect("mined after rebroadcast")
-}
-
-/// A node (an archive node if `archive`) with two coinbases to the wallet
-/// ([`test_key_miner`]), then a hundred to nobody so that both are mature
-/// (COINBASE_MATURITY = 100) before anything spends them. `None` where no
-/// node binary is available.
-fn node_with_mature_coinbases(archive: bool) -> Option<Node> {
-    let opts = |o: NodeOpts| NodeOpts { archive, ..o };
-    let mut node = Node::start_or_skip(opts(test_key_miner()))?;
-    node.mine(2);
-    node.restart(opts(NodeOpts::default())).unwrap();
-    node.mine(100);
-    Some(node)
 }
 
 /// docs/testing.md §3 row 15 in spirit, plus the status surface: the daemon sees
@@ -168,7 +155,7 @@ fn daemon_status_and_key_init_against_the_real_node() {
 #[test]
 fn restore_mine_shield_send_and_reorg_against_the_real_node() {
     let wallet_taddr = test_key_transparent_address();
-    let Some(node) = node_with_mature_coinbases(false) else {
+    let Some(node) = node_with_mature_coinbases(|o| o) else {
         return;
     };
     assert_eq!(node.tip_height(), 102);
@@ -178,7 +165,7 @@ fn restore_mine_shield_send_and_reorg_against_the_real_node() {
     let (fx, pw, funded) = funded_wallet(&node);
 
     // Row 3, first half: shield everything into Ironwood.
-    let (shield_txid, b) = shield(&fx, &pw, &log, |txid| {
+    let (shield_txid, b) = shield(&fx, "main", &pw, &log, |txid| {
         assert_eq!(node.mempool(), vec![txid], "the node accepted it");
         node.mine(2);
     });
@@ -201,7 +188,10 @@ fn restore_mine_shield_send_and_reorg_against_the_real_node() {
     assert!(bob_ua.starts_with("uregtest1"), "{bob_ua}");
     let run = fx.gyges(&["address", "inspect", &bob_ua, "--json"]).ok();
     assert_eq!(run.json()["kind"], "ADDRESS_KIND_UNIFIED");
-    let pay_bob_txid = send(&fx, &pw, &log, &bob_ua, "1").stdout.trim().to_string();
+    let pay_bob_txid = send(&fx, "main", &pw, &log, &bob_ua, "1")
+        .stdout
+        .trim()
+        .to_string();
     // docs/architecture.md Sync §7: while the payment is in the node's mempool, bob sees it
     // as pending (the loop finds it on its own; `sync mempool` forces it).
     fx.gyges(&["-k", "bob", "sync", "mempool"])
@@ -253,7 +243,7 @@ fn restore_mine_shield_send_and_reorg_against_the_real_node() {
     assert!(after_bob > shielded - 100_100_000, "{b}");
 
     // Row 3, second half: pay a transparent address (the wallet's own).
-    let pay_t_txid = send(&fx, &pw, &log, &wallet_taddr, "0.5")
+    let pay_t_txid = send(&fx, "main", &pw, &log, &wallet_taddr, "0.5")
         .stdout
         .trim()
         .to_string();
@@ -374,12 +364,12 @@ fn restore_mine_shield_send_and_reorg_against_the_real_node() {
 #[test]
 fn zip320_against_the_real_node() {
     let wallet_taddr = test_key_transparent_address();
-    let Some(mut node) = node_with_mature_coinbases(false) else {
+    let Some(mut node) = node_with_mature_coinbases(|o| o) else {
         return;
     };
     let log = node.log_path();
     let (mut fx, pw, funded) = funded_wallet(&node);
-    let (shield_txid, b) = shield(&fx, &pw, &log, |_| {
+    let (shield_txid, b) = shield(&fx, "main", &pw, &log, |_| {
         node.mine(2);
     });
     let shielded = spendable(&b, "POOL_IRONWOOD");
@@ -389,7 +379,7 @@ fn zip320_against_the_real_node() {
 
     // Row 9: both steps accepted by the mempool at once (the node chains
     // them), mined together.
-    let (s1, s2) = tex_txids(&fx, &send(&fx, &pw, &log, &tex_addr, "1"));
+    let (s1, s2) = tex_txids(&fx, &send(&fx, "main", &pw, &log, &tex_addr, "1"));
     // The queue gets step 2 in while step 1 is still unmined (the node
     // chains them), whether or not the send's own attempt was accepted.
     wait_mempool(&node, &[&s1, &s2]);
@@ -397,7 +387,7 @@ fn zip320_against_the_real_node() {
     let mined_at = node.tip_height();
     assert_eq!(node.mined_height(&s1), Some(mined_at));
     assert_eq!(node.mined_height(&s2), Some(mined_at), "same block");
-    let row = wait_tex_state(&fx, &s1, "TEX_STATE_STEP2_MINED");
+    let row = wait_tex_state(&fx, "main", &s1, "TEX_STATE_STEP2_MINED");
     assert_eq!(row["step2_txid"], s2, "{row}");
     assert_eq!(row["amount"], "100000000", "{row}");
     wait_for_txid(&fx, "main", &s1, 1);
@@ -414,7 +404,7 @@ fn zip320_against_the_real_node() {
     // daemon is killed before anything is mined. The restarted queue puts
     // back whatever the node lost, from the bytes it stored, and the txids
     // do not change.
-    let (s1b, s2b) = tex_txids(&fx, &send(&fx, &pw, &log, &tex_addr, "0.5"));
+    let (s1b, s2b) = tex_txids(&fx, &send(&fx, "main", &pw, &log, &tex_addr, "0.5"));
     wait_mempool(&node, &[&s1b, &s2b]);
     fx.kill_daemon();
     node.restart(NodeOpts::default()).unwrap();
@@ -423,7 +413,7 @@ fn zip320_against_the_real_node() {
     start_daemon(&mut fx, &node);
     wait_mempool(&node, &[&s1b, &s2b]);
     node.mine(1);
-    let row = wait_tex_state(&fx, &s1b, "TEX_STATE_STEP2_MINED");
+    let row = wait_tex_state(&fx, "main", &s1b, "TEX_STATE_STEP2_MINED");
     assert_eq!(row["step2_txid"], s2b, "{row}");
     assert!(
         row["attempts"].as_u64().unwrap() >= 2,
@@ -502,7 +492,7 @@ fn sapling_spend_against_the_real_node() {
     // every few hundred blocks, so a coinbase past ZIP 212 pays nothing).
     // An archive node, so that nothing is pruned while the daemon scans
     // the long chain behind the miner.
-    let Some(node) = node_with_mature_coinbases(true) else {
+    let Some(node) = node_with_mature_coinbases(|o| NodeOpts { archive: true, ..o }) else {
         return;
     };
     let log = node.log_path();
@@ -514,7 +504,7 @@ fn sapling_spend_against_the_real_node() {
             .is_some_and(|p| p.iter().any(|x| x == "POOL_SAPLING")),
         "{keys}"
     );
-    let (shield_txid, _) = shield(&fx, &pw, &log, |txid| {
+    let (shield_txid, _) = shield(&fx, "main", &pw, &log, |txid| {
         assert_eq!(node.mempool(), vec![txid], "the node accepted it");
         node.mine(2);
     });
@@ -533,7 +523,7 @@ fn sapling_spend_against_the_real_node() {
         .stdout
         .trim()
         .to_string();
-    let pay = send(&fx, &pw, &log, &bob_sapling, "1")
+    let pay = send(&fx, "main", &pw, &log, &bob_sapling, "1")
         .stdout
         .trim()
         .to_string();
@@ -544,21 +534,17 @@ fn sapling_spend_against_the_real_node() {
     assert_eq!(b["total_spendable"], "100000000", "{b}");
 
     // bob spends it: a Sapling spend the node must accept.
-    let run = fx
-        .gyges(&[
-            "-k",
-            "bob",
-            "tx",
-            "send",
-            "--to",
-            &gyges_regtest::burn_t_address(),
-            "--amount",
-            "0.5",
-            "--yes",
-        ])
-        .env("GYGES_PASSPHRASE_FILE", &pw)
-        .ok_with_log(&log);
-    let spend = run.stdout.trim().to_string();
+    let spend = send(
+        &fx,
+        "bob",
+        &pw,
+        &log,
+        &gyges_regtest::burn_t_address(),
+        "0.5",
+    )
+    .stdout
+    .trim()
+    .to_string();
     assert_eq!(node.mempool(), vec![spend.clone()], "the node accepted it");
     // One block past the transaction's, so its notes are under the anchor.
     node.mine(2);
@@ -601,17 +587,13 @@ const NU7_BRANCH: &str = "77190ad9";
 #[test]
 fn a_wallet_crosses_nu7_against_the_real_node() {
     const NU7: u32 = 110;
-    let nu7 = |o: NodeOpts| NodeOpts {
+    let wallet_taddr = test_key_transparent_address();
+    let Some(node) = node_with_mature_coinbases(|o| NodeOpts {
         nu7_activation_height: Some(NU7),
         ..o
-    };
-    let wallet_taddr = test_key_transparent_address();
-    let Some(mut node) = Node::start_or_skip(nu7(test_key_miner())) else {
+    }) else {
         return;
     };
-    node.mine(2);
-    node.restart(nu7(NodeOpts::default())).unwrap();
-    node.mine(100);
     let log = node.log_path();
     let config = format!("{NODE_CONFIG}[regtest]\nnu7_activation_height = {NU7}\n");
     let (fx, pw, _) = funded_wallet_with(&node, &config);
@@ -619,7 +601,7 @@ fn a_wallet_crosses_nu7_against_the_real_node() {
     assert!(!status.stdout.contains("node warning"), "{status:?}");
 
     // Before NU7: expiries capped at NU7 - 1, the NU6.3 branch.
-    let (shield_txid, _) = shield(&fx, &pw, &log, |_| {
+    let (shield_txid, _) = shield(&fx, "main", &pw, &log, |_| {
         node.mine(2);
     });
     assert_eq!(node.mined_height(&shield_txid), Some(103));
@@ -628,7 +610,7 @@ fn a_wallet_crosses_nu7_against_the_real_node() {
         (NU6_3_BRANCH.to_string(), NU7 - 1),
         "target 103 + 40 would cross NU7"
     );
-    let pre = send(&fx, &pw, &log, &wallet_taddr, "0.5")
+    let pre = send(&fx, "main", &pw, &log, &wallet_taddr, "0.5")
         .stdout
         .trim()
         .to_string();
@@ -654,7 +636,7 @@ fn a_wallet_crosses_nu7_against_the_real_node() {
     assert!(!status.stdout.contains("node warning"), "{status:?}");
 
     // After NU7: the NU7 branch and target + 120.
-    let post = send(&fx, &pw, &log, &wallet_taddr, "0.25")
+    let post = send(&fx, "main", &pw, &log, &wallet_taddr, "0.25")
         .stdout
         .trim()
         .to_string();

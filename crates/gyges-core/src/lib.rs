@@ -18,6 +18,7 @@
 #![forbid(unsafe_code)]
 
 pub mod addresses;
+pub mod balance;
 pub mod birthday;
 pub mod config;
 pub mod db;
@@ -34,17 +35,20 @@ pub mod profile;
 pub mod recovery;
 pub mod registry;
 pub mod sync;
-#[cfg(feature = "test-util")]
+#[cfg(any(test, feature = "test-util"))]
 pub mod testing;
 pub mod tx;
 pub mod vault;
 
+pub use addresses::AddressError;
 pub use birthday::{BirthdayError, ResolvedBirthday};
 pub use config::{Config, ConfigError};
+pub use history::HistoryError;
 pub use log::Sensitive;
 pub use network::{ConsensusParams, Network};
 pub use paths::Home;
-pub use profile::{KeyProfile, ProfileError};
+pub use pczt_io::PcztError;
+pub use profile::{KeyProfile, ModeConfig, ProfileError};
 pub use registry::{KeyEntry, KeyRegistry, NewLocalSeedKey, RegistryError};
 pub use sync::{KeyProgress, StallReason, SyncError, SyncState};
 pub use tx::{Provers, TxError};
@@ -62,6 +66,17 @@ pub enum SigningMode {
     WatchOnly,
     /// `seed.age` without `wallet.sqlite`; the `--airgapped` signing box (Q-K5).
     SignerOnly,
+}
+
+impl std::fmt::Display for SigningMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            SigningMode::LocalSeed => "local-seed",
+            SigningMode::KeystoneQr => "keystone-qr",
+            SigningMode::WatchOnly => "watch-only",
+            SigningMode::SignerOnly => "signer-only",
+        })
+    }
 }
 
 /// Shielded and transparent pools, as data rather than code paths (Q-D7).
@@ -112,6 +127,44 @@ impl Pool {
             .into_iter()
             .find(|p| p.as_str().eq_ignore_ascii_case(s))
     }
+}
+
+impl From<Pool> for zcash_protocol::PoolType {
+    fn from(pool: Pool) -> Self {
+        use zcash_protocol::{PoolType, ShieldedPool};
+        match pool {
+            Pool::Transparent => PoolType::Transparent,
+            Pool::Sapling => PoolType::Shielded(ShieldedPool::Sapling),
+            Pool::Orchard => PoolType::Shielded(ShieldedPool::Orchard),
+            Pool::Ironwood => PoolType::Shielded(ShieldedPool::Ironwood),
+        }
+    }
+}
+
+impl From<zcash_protocol::PoolType> for Pool {
+    fn from(pool: zcash_protocol::PoolType) -> Self {
+        use zcash_protocol::{PoolType, ShieldedPool};
+        match pool {
+            PoolType::Transparent => Pool::Transparent,
+            PoolType::Shielded(ShieldedPool::Sapling) => Pool::Sapling,
+            PoolType::Shielded(ShieldedPool::Orchard) => Pool::Orchard,
+            PoolType::Shielded(ShieldedPool::Ironwood) => Pool::Ironwood,
+        }
+    }
+}
+
+impl From<orchard::ValuePool> for Pool {
+    fn from(pool: orchard::ValuePool) -> Self {
+        match pool {
+            orchard::ValuePool::Orchard => Pool::Orchard,
+            orchard::ValuePool::Ironwood => Pool::Ironwood,
+        }
+    }
+}
+
+/// Decode a 64-character hex string into 32 raw bytes (no reversal).
+pub fn decode_hex_32(s: &str) -> Option<[u8; 32]> {
+    hex::decode(s).ok()?.try_into().ok()
 }
 
 /// `N` bytes of operating-system randomness (`getrandom`), for keys,

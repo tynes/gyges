@@ -3,7 +3,11 @@
 use std::path::PathBuf;
 
 use gyges_proto::v1::gyges_client::GygesClient;
-use gyges_proto::v1::{ErrorReason, GetInfoRequest, GetInfoResponse, GygesError, Network};
+use gyges_proto::v1::{
+    CompleteKeystoneSignRequest, CompleteKeystoneSignResponse, ErrorReason, GetInfoRequest,
+    GetInfoResponse, GygesError, ListSigningSessionsRequest, ListSigningSessionsResponse, Network,
+    UnlockKeyRequest, UnlockKeyResponse, UnlockScope,
+};
 use gyges_proto::{API_MAJOR, API_MINOR, uds};
 use tonic::transport::Channel;
 
@@ -32,7 +36,83 @@ pub struct Conn {
     pub info: GetInfoResponse,
 }
 
+impl Conn {
+    /// The key name shown in prompts: `requested`, else the daemon's default.
+    pub fn effective_key<'a>(&'a self, requested: &'a str) -> &'a str {
+        if requested.is_empty() {
+            &self.info.default_key
+        } else {
+            requested
+        }
+    }
+
+    /// Best-effort abort of a signing session.
+    pub async fn abort_session(&mut self, session_id: &str) {
+        crate::send_flow::abort_session(&mut self.client, session_id).await;
+    }
+
+    /// Complete a pending Keystone signing session on this connection.
+    pub async fn complete_keystone_sign(
+        &mut self,
+        session_id: &str,
+        payload: Vec<u8>,
+    ) -> Result<CompleteKeystoneSignResponse, CliError> {
+        Ok(self
+            .client
+            .complete_keystone_sign(CompleteKeystoneSignRequest {
+                session_id: session_id.to_string(),
+                payload,
+            })
+            .await?
+            .into_inner())
+    }
+
+    /// List signing sessions (and ZIP 320 transfers).
+    pub async fn list_sessions(
+        &mut self,
+        key_id: &str,
+        include_finished: bool,
+    ) -> Result<ListSigningSessionsResponse, CliError> {
+        Ok(self
+            .client
+            .list_signing_sessions(ListSigningSessionsRequest {
+                key_id: key_id.to_string(),
+                include_finished,
+            })
+            .await?
+            .into_inner())
+    }
+
+    /// Unlock a key (daemon-scoped or session-scoped).
+    pub async fn unlock_key(
+        &mut self,
+        key_id: &str,
+        passphrase: String,
+        ttl_secs: u32,
+        session_id: &str,
+        scope: UnlockScope,
+    ) -> Result<UnlockKeyResponse, CliError> {
+        Ok(self
+            .client
+            .unlock_key(UnlockKeyRequest {
+                key_id: key_id.to_string(),
+                passphrase,
+                ttl_secs,
+                session_id: session_id.to_string(),
+                scope: scope as i32,
+            })
+            .await?
+            .into_inner())
+    }
+}
+
 impl Ctx {
+    /// Emit `value` as one JSON line on stdout.
+    pub fn emit_json<T: serde::Serialize>(&self, value: &T) -> Result<(), CliError> {
+        println!("{}", crate::output::to_json(value)?);
+        Ok(())
+    }
+
     /// `--json`: `value` as one JSON line on stdout; otherwise `human()`
     /// printed to stdout as is.
     pub fn print<T: serde::Serialize>(
@@ -41,7 +121,7 @@ impl Ctx {
         human: impl FnOnce() -> String,
     ) -> Result<(), CliError> {
         if self.json {
-            println!("{}", crate::output::to_json(value)?);
+            self.emit_json(value)?;
         } else {
             print!("{}", human());
         }
@@ -56,7 +136,7 @@ impl Ctx {
         note: impl FnOnce(),
     ) -> Result<(), CliError> {
         if self.json {
-            println!("{}", crate::output::to_json(value)?);
+            self.emit_json(value)?;
         } else if !self.quiet {
             note();
         }
@@ -117,7 +197,7 @@ impl Ctx {
         };
         let mut client = GygesClient::new(channel);
         let info = client.get_info(GetInfoRequest {}).await?.into_inner();
-        check_handshake(&info, self.network, self.quiet)?;
+        check_handshake(&info, self.network, self.quiet || self.json)?;
         Ok(Conn { client, info })
     }
 }

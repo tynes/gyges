@@ -14,21 +14,21 @@ use age::secrecy::SecretString;
 use gyges_chain::ChainError;
 use gyges_core::registry::{NewKeystoneKey, NewLocalSeedKey};
 use gyges_core::vault::manager::{Auth, Scope, UnlockState};
-use gyges_core::{
-    BirthdayError, KeyEntry, Network, ResolvedBirthday, SigningMode, birthday, vault,
-};
+use gyges_core::{BirthdayError, KeyEntry, Network, ResolvedBirthday, birthday, vault};
 use gyges_proto::v1::{
-    self, ErrorReason, ExportSeedRequest, ExportSeedResponse, ExportUfvkRequest,
-    ExportUfvkResponse, GygesError, ImportKeystoneRequest, ImportKeystoneResponse, InitKeyRequest,
-    InitKeyResponse, KeySummary, LockKeyRequest, LockKeyResponse, RestoreKeyRequest,
-    RestoreKeyResponse, UnlockKeyRequest, UnlockKeyResponse, UnlockScope,
+    ErrorReason, ExportSeedRequest, ExportSeedResponse, ExportUfvkRequest, ExportUfvkResponse,
+    GygesError, ImportKeystoneRequest, ImportKeystoneResponse, InitKeyRequest, InitKeyResponse,
+    KeySummary, LockKeyRequest, LockKeyResponse, RestoreKeyRequest, RestoreKeyResponse,
+    UnlockKeyRequest, UnlockKeyResponse, UnlockScope,
 };
 use tonic::Status;
 use zcash_keys::keys::UnifiedFullViewingKey;
 use zeroize::Zeroizing;
 use zip32::fingerprint::SeedFingerprint;
 
+use crate::blocking;
 use crate::conn::ConnInfo;
+use crate::convert::{proto_pools, proto_signing_mode};
 use crate::errors::{ForKey, birthday_error, registry_error};
 use crate::service::{DaemonState, invalid};
 
@@ -39,49 +39,6 @@ pub const AUDIT_TARGET: &str = "gyges::audit";
 /// The literal `ExportSeed.confirmation` must equal (docs/interface.md CLI §2.2).
 pub(crate) const REVEAL_SEED: &str = "reveal seed";
 
-/// `gyges_core::SigningMode` → wire enum.
-pub(crate) fn proto_signing_mode(mode: SigningMode) -> v1::SigningMode {
-    match mode {
-        SigningMode::LocalSeed => v1::SigningMode::LocalSeed,
-        SigningMode::KeystoneQr => v1::SigningMode::KeystoneQr,
-        SigningMode::WatchOnly => v1::SigningMode::WatchOnly,
-        SigningMode::SignerOnly => v1::SigningMode::SignerOnly,
-    }
-}
-
-/// `gyges_core::Pool` → wire enum. The daemon is the only crate that links
-/// both: the core knows no wire format and has no `UNSPECIFIED` pool, and
-/// the CLI links only `gyges-proto`. This and [`wire_pool`] are the bridge.
-pub(crate) fn proto_pool(pool: gyges_core::Pool) -> v1::Pool {
-    match pool {
-        gyges_core::Pool::Transparent => v1::Pool::Transparent,
-        gyges_core::Pool::Sapling => v1::Pool::Sapling,
-        gyges_core::Pool::Orchard => v1::Pool::Orchard,
-        gyges_core::Pool::Ironwood => v1::Pool::Ironwood,
-    }
-}
-
-/// Wire enum → `gyges_core::Pool`; `UNSPECIFIED` is `None` and a value this
-/// build does not know is refused.
-pub(crate) fn wire_pool(pool: i32) -> Result<Option<gyges_core::Pool>, Status> {
-    match v1::Pool::try_from(pool) {
-        Ok(v1::Pool::Unspecified) => Ok(None),
-        Ok(v1::Pool::Transparent) => Ok(Some(gyges_core::Pool::Transparent)),
-        Ok(v1::Pool::Sapling) => Ok(Some(gyges_core::Pool::Sapling)),
-        Ok(v1::Pool::Orchard) => Ok(Some(gyges_core::Pool::Orchard)),
-        Ok(v1::Pool::Ironwood) => Ok(Some(gyges_core::Pool::Ironwood)),
-        Err(_) => Err(GygesError::new(
-            ErrorReason::InvalidArgument,
-            format!("unknown pool {pool}"),
-        )
-        .into_status()),
-    }
-}
-
-fn proto_pools(pools: &[gyges_core::Pool]) -> Vec<i32> {
-    pools.iter().map(|&p| proto_pool(p) as i32).collect()
-}
-
 /// One `KeySummary` row. `locked` is false only for a daemon-scoped unlock:
 /// connection-scoped ones are usable by nobody else and are not shown
 /// (docs/interface.md API §6.3).
@@ -90,18 +47,17 @@ pub(crate) fn summary(entry: &KeyEntry, default_key: &str, unlocks: &[UnlockStat
     let unlock = unlocks.iter().find(|u| u.key_id == p.key_id);
     KeySummary {
         key_id: p.key_id.clone(),
-        signing_mode: proto_signing_mode(p.signing_mode) as i32,
+        signing_mode: proto_signing_mode(p.signing_mode()) as i32,
         is_default: p.key_id == default_key,
         locked: unlock.is_none(),
         unlock_expires_at: unlock.map_or(0, |u| gyges_core::profile::unix_secs(u.expires_at)),
-        birthday_height: p.birthday_height.unwrap_or(0),
+        birthday_height: p.birthday_height().unwrap_or(0),
         scanned_tip: entry.scanned_tip(),
         spend_pools: proto_pools(&p.spend_pools),
         receive_pools: proto_pools(&p.receive_pools),
-        device_version: p.device_version.clone().unwrap_or_default(),
-        seed_fingerprint: p.seed_fingerprint.clone().unwrap_or_default(),
-        transparent_best_effort_below: crate::backfill::load_report(entry)
-            .map_or(0, |r| r.best_effort_below),
+        device_version: p.device_version().unwrap_or_default().to_string(),
+        seed_fingerprint: p.seed_fingerprint_hex().unwrap_or_default(),
+        transparent_best_effort_below: entry.transparent_best_effort_below(),
         highest_scanned: entry.highest_scanned(),
     }
 }
@@ -144,7 +100,7 @@ async fn create_local_seed(
 ) -> Result<Arc<KeyEntry>, Status> {
     let st = state.clone();
     let id = key_id.to_string();
-    let entry = tokio::task::spawn_blocking(move || {
+    let entry = blocking(move || {
         st.registry.create_local_seed(NewLocalSeedKey {
             key_id: &id,
             entropy: &entropy,
@@ -155,7 +111,6 @@ async fn create_local_seed(
         })
     })
     .await
-    .map_err(|e| Status::internal(e.to_string()))?
     .map_err(registry_error)?;
     Ok(entry)
 }
@@ -194,16 +149,22 @@ pub(crate) async fn init_key(
     let (entry, birthday_height) = if state.config.airgapped {
         let st = state.clone();
         let id = key_id.clone();
-        let entry = tokio::task::spawn_blocking(move || {
+        let entry = blocking(move || {
             st.registry
                 .create_signer_only(&id, &entropy, passphrase, None)
         })
         .await
-        .map_err(|e| Status::internal(e.to_string()))?
         .map_err(registry_error)?;
         (entry, 0)
     } else {
-        let birthday = birthday::resolve(state.network, state.chain.as_deref(), None)
+        let birthday = birthday::resolve(
+            state.network,
+            state
+                .chain
+                .as_deref()
+                .map(|c| c as &dyn gyges_chain::ChainBackend),
+            None,
+        )
             .await
             .map_err(|e| match e {
                 BirthdayError::NodeRequired(_) => GygesError::new(
@@ -283,7 +244,16 @@ async fn resolve_import_birthday(
     requested: u32,
     allow_backfill: bool,
 ) -> Result<(ResolvedBirthday, u32, Vec<String>), Status> {
-    match birthday::resolve(state.network, state.chain.as_deref(), Some(requested)).await {
+    match birthday::resolve(
+        state.network,
+        state
+            .chain
+            .as_deref()
+            .map(|c| c as &dyn gyges_chain::ChainBackend),
+        Some(requested),
+    )
+    .await
+    {
         Ok(b) => Ok((b, 0, Vec::new())),
         Err(BirthdayError::BelowRetention {
             height,
@@ -330,7 +300,7 @@ pub(crate) async fn import_keystone(
     let height = birthday.height;
     let st = state.clone();
     let (id, ex) = (key_id.clone(), export.clone());
-    let entry = tokio::task::spawn_blocking(move || {
+    let entry = blocking(move || {
         st.registry.create_keystone(NewKeystoneKey {
             key_id: &id,
             ufvk: &ex.ufvk,
@@ -342,7 +312,6 @@ pub(crate) async fn import_keystone(
         })
     })
     .await
-    .map_err(|e| Status::internal(e.to_string()))?
     .map_err(registry_error)?;
     maybe_set_default(&state, &key_id, req.set_default);
     tracing::info!(
@@ -355,7 +324,7 @@ pub(crate) async fn import_keystone(
     let profile = entry.profile();
     Ok(ImportKeystoneResponse {
         key_id,
-        seed_fingerprint: profile.seed_fingerprint.clone().unwrap_or_default(),
+        seed_fingerprint: profile.seed_fingerprint_hex().unwrap_or_default(),
         device_version: export.device_version,
         ufvk: entry.ufvk().unwrap_or_default(),
         spend_pools: proto_pools(&profile.spend_pools),
@@ -483,11 +452,9 @@ async fn below_retention(
         .await
         .map_err(birthday_error)?;
     let overlap = state.config.fallback_lightwalletd.overlap_blocks;
-    let tip = chain
-        .status()
-        .bounds
-        .map_or(retained_from + overlap, |b| u32::from(b.tip_height));
-    let handoff = (retained_from + overlap).min(tip);
+    let handoff = chain.status().bounds.map_or(retained_from + overlap, |b| {
+        u32::from(crate::backfill::handoff_height(&b, overlap))
+    });
     tracing::info!(
         height,
         retained_from,
@@ -522,9 +489,8 @@ pub(crate) async fn unlock_key(
     let key_id = key.key_id().to_string();
     let st = state.clone();
     let k = key.clone();
-    let unlocked = tokio::task::spawn_blocking(move || st.vault.unlock(&k, passphrase, scope, ttl))
+    let unlocked = blocking(move || st.vault.unlock(&k, passphrase, scope, ttl))
         .await
-        .map_err(|e| Status::internal(e.to_string()))?
         .for_key(&key_id)?;
     tracing::info!(target: AUDIT_TARGET, key_id, event = "unlock", scope = ?unlocked.scope);
     Ok(UnlockKeyResponse {
@@ -579,7 +545,7 @@ pub(crate) fn export_ufvk(
     };
     Ok(ExportUfvkResponse {
         ufvk,
-        birthday_height: key.profile().birthday_height.unwrap_or(0),
+        birthday_height: key.profile().birthday_height().unwrap_or(0),
     })
 }
 
@@ -608,15 +574,14 @@ pub(crate) async fn export_seed(
     let key_id = key.key_id().to_string();
     let st = state.clone();
     let k = key.clone();
-    let entropy = tokio::task::spawn_blocking(move || st.vault.verify_passphrase(&k, passphrase))
+    let entropy = blocking(move || st.vault.verify_passphrase(&k, passphrase))
         .await
-        .map_err(|e| Status::internal(e.to_string()))?
         .for_key(&key_id)?;
     let mnemonic = vault::mnemonic_phrase(&entropy);
     drop(entropy);
     tracing::info!(target: AUDIT_TARGET, key_id, event = "export_seed");
     Ok(ExportSeedResponse {
         mnemonic: mnemonic.to_string(),
-        birthday_height: key.profile().birthday_height.unwrap_or(0),
+        birthday_height: key.profile().birthday_height().unwrap_or(0),
     })
 }

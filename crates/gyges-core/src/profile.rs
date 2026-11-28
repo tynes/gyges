@@ -6,7 +6,6 @@
 //! `key restore` / the import commands, rewritten atomically by migrations,
 //! and never contains key material.
 
-use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -27,53 +26,327 @@ pub const WALLET_FILE: &str = "wallet.sqlite";
 /// The `schema_version` this build writes and understands.
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// What `local-seed` profiles spent from before Sapling spending landed
-///; see [`KeyProfile::upgrade`].
+/// What `local-seed` profiles spent from before Sapling spending landed;
+/// see [`KeyProfile::upgrade`].
 pub const PRE_SAPLING_LOCAL_SEED_SPEND_POOLS: [Pool; 3] =
     [Pool::Orchard, Pool::Ironwood, Pool::Transparent];
+
 /// The only `seed_format` today: an armored age file with one scrypt
 /// passphrase recipient over the 32-byte BIP 39 entropy.
 pub const SEED_FORMAT_AGE_SCRYPT_V1: &str = "age-scrypt-v1";
 
-/// One key's metadata. Field semantics are the table in docs/architecture.md Data model §3;
-/// [`KeyProfile::validate`] enforces the per-mode rules.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Mode-specific validated fields of a [`KeyProfile`], making invalid
+/// combinations (e.g. `local-seed` without `seed_format` or `birthday_height`,
+/// or `signer-only` with `birthday_height`) unrepresentable in memory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModeConfig {
+    LocalSeed {
+        birthday_height: u32,
+        seed_format: String,
+        seed_fingerprint: [u8; 32],
+        account_index: u32,
+    },
+    SignerOnly {
+        seed_format: String,
+        seed_fingerprint: [u8; 32],
+        account_index: u32,
+    },
+    KeystoneQr {
+        birthday_height: u32,
+        seed_fingerprint: [u8; 32],
+        device_version: String,
+        account_index: u32,
+        ufvk: String,
+    },
+    WatchOnly {
+        birthday_height: u32,
+        seed_fingerprint: Option<[u8; 32]>,
+        account_index: u32,
+        ufvk: String,
+    },
+}
+
+impl ModeConfig {
+    pub fn signing_mode(&self) -> SigningMode {
+        match self {
+            ModeConfig::LocalSeed { .. } => SigningMode::LocalSeed,
+            ModeConfig::SignerOnly { .. } => SigningMode::SignerOnly,
+            ModeConfig::KeystoneQr { .. } => SigningMode::KeystoneQr,
+            ModeConfig::WatchOnly { .. } => SigningMode::WatchOnly,
+        }
+    }
+}
+
+/// One key's validated metadata. On disk this serializes to the flat JSON
+/// schema in docs/architecture.md Data model §3 via a private serde DTO.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyProfile {
     pub schema_version: u32,
     /// Equals the directory name.
     pub key_id: String,
     /// Must equal the home's network.
     pub network: Network,
-    pub signing_mode: SigningMode,
-    /// Required for every mode except `signer-only`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub birthday_height: Option<u32>,
     /// RFC 3339, UTC.
     pub created_at: String,
     /// Input selection is restricted to these; empty for `watch-only`.
     pub spend_pools: Vec<Pool>,
     /// Default receivers for `address new`; empty for `signer-only`.
-    #[serde(default)]
     pub receive_pools: Vec<Pool>,
-    /// `local-seed` and `signer-only` only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seed_format: Option<String>,
-    /// ZIP 32 seed fingerprint, hex; every mode that derives from a seed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seed_fingerprint: Option<String>,
-    /// `keystone-qr` only, from `zcash-accounts`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device_version: Option<String>,
-    /// ZIP 32 account index; 0 unless imported otherwise.
-    #[serde(default)]
-    pub account_index: u32,
-    /// `keystone-qr` and `watch-only`: the imported UFVK, kept here so the
-    /// profile is readable without SQLite.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ufvk: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: ModeConfig,
     pub label: Option<String>,
+}
+
+/// Wire/disk JSON representation of `profile.json`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawKeyProfile {
+    schema_version: u32,
+    key_id: String,
+    network: Network,
+    signing_mode: SigningMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    birthday_height: Option<u32>,
+    created_at: String,
+    spend_pools: Vec<Pool>,
+    #[serde(default)]
+    receive_pools: Vec<Pool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seed_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seed_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device_version: Option<String>,
+    #[serde(default)]
+    account_index: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ufvk: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+}
+
+impl From<&KeyProfile> for RawKeyProfile {
+    fn from(p: &KeyProfile) -> Self {
+        let (birthday_height, seed_format, seed_fingerprint, device_version, account_index, ufvk) =
+            match &p.mode {
+                ModeConfig::LocalSeed {
+                    birthday_height,
+                    seed_format,
+                    seed_fingerprint,
+                    account_index,
+                } => (
+                    Some(*birthday_height),
+                    Some(seed_format.clone()),
+                    Some(hex::encode(seed_fingerprint)),
+                    None,
+                    *account_index,
+                    None,
+                ),
+                ModeConfig::SignerOnly {
+                    seed_format,
+                    seed_fingerprint,
+                    account_index,
+                } => (
+                    None,
+                    Some(seed_format.clone()),
+                    Some(hex::encode(seed_fingerprint)),
+                    None,
+                    *account_index,
+                    None,
+                ),
+                ModeConfig::KeystoneQr {
+                    birthday_height,
+                    seed_fingerprint,
+                    device_version,
+                    account_index,
+                    ufvk,
+                } => (
+                    Some(*birthday_height),
+                    None,
+                    Some(hex::encode(seed_fingerprint)),
+                    Some(device_version.clone()),
+                    *account_index,
+                    Some(ufvk.clone()),
+                ),
+                ModeConfig::WatchOnly {
+                    birthday_height,
+                    seed_fingerprint,
+                    account_index,
+                    ufvk,
+                } => (
+                    Some(*birthday_height),
+                    None,
+                    seed_fingerprint.map(hex::encode),
+                    None,
+                    *account_index,
+                    Some(ufvk.clone()),
+                ),
+            };
+        Self {
+            schema_version: p.schema_version,
+            key_id: p.key_id.clone(),
+            network: p.network,
+            signing_mode: p.mode.signing_mode(),
+            birthday_height,
+            created_at: p.created_at.clone(),
+            spend_pools: p.spend_pools.clone(),
+            receive_pools: p.receive_pools.clone(),
+            seed_format,
+            seed_fingerprint,
+            device_version,
+            account_index,
+            ufvk,
+            label: p.label.clone(),
+        }
+    }
+}
+
+impl RawKeyProfile {
+    fn into_validated(
+        self,
+        expected_network: Network,
+        directory: &str,
+    ) -> Result<KeyProfile, ProfileError> {
+        if self.schema_version > SCHEMA_VERSION {
+            return Err(ProfileError::SchemaTooNew {
+                found: self.schema_version,
+            });
+        }
+        if self.schema_version != SCHEMA_VERSION {
+            return Err(ProfileError::SchemaUnsupported {
+                found: self.schema_version,
+            });
+        }
+        if !is_valid_key_id(&self.key_id) {
+            return Err(ProfileError::InvalidKeyId(self.key_id));
+        }
+        if self.key_id != directory {
+            return Err(ProfileError::KeyIdMismatch {
+                found: self.key_id,
+                directory: directory.to_string(),
+            });
+        }
+        if self.network != expected_network {
+            return Err(ProfileError::NetworkMismatch {
+                found: self.network,
+                expected: expected_network,
+            });
+        }
+        let mode = self.signing_mode;
+        let invalid = |detail: &str| ProfileError::Invalid {
+            mode,
+            detail: detail.to_string(),
+        };
+        let parse_fp = |fp: &str| -> Result<[u8; 32], ProfileError> {
+            if fp.len() == 64 && fp.chars().all(|c| c.is_ascii_hexdigit()) {
+                crate::decode_hex_32(fp)
+                    .ok_or_else(|| invalid("seed_fingerprint must be 64 hex characters"))
+            } else {
+                Err(invalid("seed_fingerprint must be 64 hex characters"))
+            }
+        };
+        let require_seed_format = |sf: Option<String>| -> Result<String, ProfileError> {
+            match sf {
+                Some(f) if f == SEED_FORMAT_AGE_SCRYPT_V1 => Ok(f),
+                Some(f) => Err(invalid(&format!("unknown seed_format \"{f}\""))),
+                None => Err(invalid("seed_format is required")),
+            }
+        };
+        let require_ufvk = |u: Option<String>| -> Result<String, ProfileError> {
+            match u {
+                Some(s) if !s.is_empty() => Ok(s),
+                _ => Err(invalid("ufvk is required")),
+            }
+        };
+        let mode_cfg = match mode {
+            SigningMode::LocalSeed => {
+                let birthday_height = self
+                    .birthday_height
+                    .ok_or_else(|| invalid("birthday_height is required"))?;
+                let seed_format = require_seed_format(self.seed_format)?;
+                let fp = self
+                    .seed_fingerprint
+                    .as_deref()
+                    .ok_or_else(|| invalid("seed_fingerprint is required"))?;
+                ModeConfig::LocalSeed {
+                    birthday_height,
+                    seed_format,
+                    seed_fingerprint: parse_fp(fp)?,
+                    account_index: self.account_index,
+                }
+            }
+            SigningMode::SignerOnly => {
+                if self.birthday_height.is_some() {
+                    return Err(invalid("birthday_height must be absent"));
+                }
+                let seed_format = require_seed_format(self.seed_format)?;
+                let fp = self
+                    .seed_fingerprint
+                    .as_deref()
+                    .ok_or_else(|| invalid("seed_fingerprint is required"))?;
+                if !self.receive_pools.is_empty() {
+                    return Err(invalid("receive_pools must be empty"));
+                }
+                ModeConfig::SignerOnly {
+                    seed_format,
+                    seed_fingerprint: parse_fp(fp)?,
+                    account_index: self.account_index,
+                }
+            }
+            SigningMode::KeystoneQr => {
+                let birthday_height = self
+                    .birthday_height
+                    .ok_or_else(|| invalid("birthday_height is required"))?;
+                if self.seed_format.is_some() {
+                    return Err(invalid("seed_format must be absent"));
+                }
+                let fp = self
+                    .seed_fingerprint
+                    .as_deref()
+                    .ok_or_else(|| invalid("seed_fingerprint is required"))?;
+                let ufvk = require_ufvk(self.ufvk)?;
+                let device_version = self
+                    .device_version
+                    .ok_or_else(|| invalid("device_version is required"))?;
+                ModeConfig::KeystoneQr {
+                    birthday_height,
+                    seed_fingerprint: parse_fp(fp)?,
+                    device_version,
+                    account_index: self.account_index,
+                    ufvk,
+                }
+            }
+            SigningMode::WatchOnly => {
+                let birthday_height = self
+                    .birthday_height
+                    .ok_or_else(|| invalid("birthday_height is required"))?;
+                if self.seed_format.is_some() {
+                    return Err(invalid("seed_format must be absent"));
+                }
+                let seed_fingerprint =
+                    self.seed_fingerprint.as_deref().map(parse_fp).transpose()?;
+                let ufvk = require_ufvk(self.ufvk)?;
+                if !self.spend_pools.is_empty() {
+                    return Err(invalid("spend_pools must be empty"));
+                }
+                ModeConfig::WatchOnly {
+                    birthday_height,
+                    seed_fingerprint,
+                    account_index: self.account_index,
+                    ufvk,
+                }
+            }
+        };
+        Ok(KeyProfile {
+            schema_version: self.schema_version,
+            key_id: self.key_id,
+            network: self.network,
+            created_at: self.created_at,
+            spend_pools: self.spend_pools,
+            receive_pools: self.receive_pools,
+            mode: mode_cfg,
+            label: self.label,
+        })
+    }
 }
 
 /// Why a profile could not be read, written or accepted.
@@ -113,28 +386,45 @@ pub enum ProfileError {
     Invalid { mode: SigningMode, detail: String },
 }
 
-impl fmt::Display for SigningMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            SigningMode::LocalSeed => "local-seed",
-            SigningMode::KeystoneQr => "keystone-qr",
-            SigningMode::WatchOnly => "watch-only",
-            SigningMode::SignerOnly => "signer-only",
-        })
-    }
-}
-
 impl KeyProfile {
-    /// Read and parse `path` (no validation; call [`KeyProfile::validate`]).
-    pub fn load(path: &Path) -> Result<Self, ProfileError> {
+    /// Read, parse, and validate `path` against `expected_network` and `directory`.
+    pub fn load_validated(
+        path: &Path,
+        expected_network: Network,
+        directory: &str,
+    ) -> Result<Self, ProfileError> {
         let text = std::fs::read_to_string(path).map_err(|source| ProfileError::Read {
             path: path.to_path_buf(),
             source,
         })?;
-        serde_json::from_str(&text).map_err(|source| ProfileError::Parse {
-            path: path.to_path_buf(),
-            source,
-        })
+        let raw: RawKeyProfile =
+            serde_json::from_str(&text).map_err(|source| ProfileError::Parse {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        raw.into_validated(expected_network, directory)
+    }
+
+    /// Parse and validate JSON text against `expected_network` and `directory`.
+    pub fn parse_validated(
+        text: &str,
+        expected_network: Network,
+        directory: &str,
+    ) -> Result<Self, ProfileError> {
+        let raw: RawKeyProfile =
+            serde_json::from_str(text).map_err(|source| ProfileError::Parse {
+                path: PathBuf::from(PROFILE_FILE),
+                source,
+            })?;
+        raw.into_validated(expected_network, directory)
+    }
+
+    /// Verify identity invariants (schema version, key id grammar, directory,
+    /// network, pool restrictions) before saving a constructed profile.
+    pub fn validate(&self, expected_network: Network, directory: &str) -> Result<(), ProfileError> {
+        RawKeyProfile::from(self)
+            .into_validated(expected_network, directory)
+            .map(drop)
     }
 
     /// Write `path` atomically: a `0600` temporary in the same directory,
@@ -144,21 +434,17 @@ impl KeyProfile {
             path: path.to_path_buf(),
             source,
         };
+        let raw = RawKeyProfile::from(self);
         let mut text =
-            serde_json::to_string_pretty(self).map_err(|e| write(io::Error::other(e)))?;
+            serde_json::to_string_pretty(&raw).map_err(|e| write(io::Error::other(e)))?;
         text.push('\n');
         perms::write_private_atomic(path, text.as_bytes()).map_err(write)
     }
 
     /// Bring a profile written by an older build up to date, in memory;
-    /// `true` when something changed and the caller should save it. Before
-    /// M6 every `local-seed` profile was written with exactly
-    /// [`PRE_SAPLING_LOCAL_SEED_SPEND_POOLS`] and no command could change
-    /// it, so that list is a default, not a choice: it gains Sapling now
-    /// that Sapling notes can be spent. Any
-    /// other list is left alone.
+    /// `true` when something changed and the caller should save it.
     pub fn upgrade(&mut self) -> bool {
-        if self.signing_mode == SigningMode::LocalSeed
+        if self.signing_mode() == SigningMode::LocalSeed
             && self.spend_pools == PRE_SAPLING_LOCAL_SEED_SPEND_POOLS
         {
             self.spend_pools = Pool::ALL.to_vec();
@@ -167,91 +453,88 @@ impl KeyProfile {
         false
     }
 
-    /// The per-mode rules of docs/architecture.md Data model §3 plus the identity checks:
-    /// schema version, key id grammar and directory name, network.
-    pub fn validate(&self, expected_network: Network, directory: &str) -> Result<(), ProfileError> {
-        if self.schema_version > SCHEMA_VERSION {
-            return Err(ProfileError::SchemaTooNew {
-                found: self.schema_version,
-            });
-        }
-        if self.schema_version != SCHEMA_VERSION {
-            return Err(ProfileError::SchemaUnsupported {
-                found: self.schema_version,
-            });
-        }
-        if !is_valid_key_id(&self.key_id) {
-            return Err(ProfileError::InvalidKeyId(self.key_id.clone()));
-        }
-        if self.key_id != directory {
-            return Err(ProfileError::KeyIdMismatch {
-                found: self.key_id.clone(),
-                directory: directory.to_string(),
-            });
-        }
-        if self.network != expected_network {
-            return Err(ProfileError::NetworkMismatch {
-                found: self.network,
-                expected: expected_network,
-            });
-        }
-        let mode = self.signing_mode;
-        let invalid = |detail: &str| ProfileError::Invalid {
-            mode,
-            detail: detail.to_string(),
-        };
-        let has_seed = matches!(mode, SigningMode::LocalSeed | SigningMode::SignerOnly);
-        let has_wallet = mode != SigningMode::SignerOnly;
+    pub fn signing_mode(&self) -> SigningMode {
+        self.mode.signing_mode()
+    }
 
-        if has_wallet && self.birthday_height.is_none() {
-            return Err(invalid("birthday_height is required"));
-        }
-        if !has_wallet && self.birthday_height.is_some() {
-            return Err(invalid("birthday_height must be absent"));
-        }
-        match (&self.seed_format, has_seed) {
-            (Some(f), true) if f != SEED_FORMAT_AGE_SCRYPT_V1 => {
-                return Err(invalid(&format!("unknown seed_format \"{f}\"")));
+    pub fn birthday_height(&self) -> Option<u32> {
+        match &self.mode {
+            ModeConfig::LocalSeed {
+                birthday_height, ..
             }
-            (None, true) => return Err(invalid("seed_format is required")),
-            (Some(_), false) => return Err(invalid("seed_format must be absent")),
-            _ => {}
-        }
-        if mode != SigningMode::WatchOnly {
-            match &self.seed_fingerprint {
-                Some(fp) if fp.len() == 64 && fp.chars().all(|c| c.is_ascii_hexdigit()) => {}
-                Some(_) => return Err(invalid("seed_fingerprint must be 64 hex characters")),
-                None => return Err(invalid("seed_fingerprint is required")),
+            | ModeConfig::KeystoneQr {
+                birthday_height, ..
             }
+            | ModeConfig::WatchOnly {
+                birthday_height, ..
+            } => Some(*birthday_height),
+            ModeConfig::SignerOnly { .. } => None,
         }
-        if matches!(mode, SigningMode::KeystoneQr | SigningMode::WatchOnly)
-            && self.ufvk.as_deref().unwrap_or("").is_empty()
-        {
-            return Err(invalid("ufvk is required"));
+    }
+
+    pub fn seed_format(&self) -> Option<&str> {
+        match &self.mode {
+            ModeConfig::LocalSeed { seed_format, .. }
+            | ModeConfig::SignerOnly { seed_format, .. } => Some(seed_format),
+            ModeConfig::KeystoneQr { .. } | ModeConfig::WatchOnly { .. } => None,
         }
-        if mode == SigningMode::KeystoneQr && self.device_version.is_none() {
-            return Err(invalid("device_version is required"));
+    }
+
+    pub fn seed_fingerprint(&self) -> Option<[u8; 32]> {
+        match &self.mode {
+            ModeConfig::LocalSeed {
+                seed_fingerprint, ..
+            }
+            | ModeConfig::SignerOnly {
+                seed_fingerprint, ..
+            }
+            | ModeConfig::KeystoneQr {
+                seed_fingerprint, ..
+            } => Some(*seed_fingerprint),
+            ModeConfig::WatchOnly {
+                seed_fingerprint, ..
+            } => *seed_fingerprint,
         }
-        if mode == SigningMode::WatchOnly && !self.spend_pools.is_empty() {
-            return Err(invalid("spend_pools must be empty"));
+    }
+
+    pub fn seed_fingerprint_hex(&self) -> Option<String> {
+        self.seed_fingerprint().map(hex::encode)
+    }
+
+    pub fn device_version(&self) -> Option<&str> {
+        match &self.mode {
+            ModeConfig::KeystoneQr { device_version, .. } => Some(device_version),
+            _ => None,
         }
-        if mode == SigningMode::SignerOnly && !self.receive_pools.is_empty() {
-            return Err(invalid("receive_pools must be empty"));
+    }
+
+    pub fn account_index(&self) -> u32 {
+        match &self.mode {
+            ModeConfig::LocalSeed { account_index, .. }
+            | ModeConfig::SignerOnly { account_index, .. }
+            | ModeConfig::KeystoneQr { account_index, .. }
+            | ModeConfig::WatchOnly { account_index, .. } => *account_index,
         }
-        Ok(())
+    }
+
+    pub fn ufvk(&self) -> Option<&str> {
+        match &self.mode {
+            ModeConfig::KeystoneQr { ufvk, .. } | ModeConfig::WatchOnly { ufvk, .. } => Some(ufvk),
+            ModeConfig::LocalSeed { .. } | ModeConfig::SignerOnly { .. } => None,
+        }
     }
 
     /// Whether this mode keeps `seed.age`.
     pub fn has_seed_file(&self) -> bool {
         matches!(
-            self.signing_mode,
-            SigningMode::LocalSeed | SigningMode::SignerOnly
+            self.mode,
+            ModeConfig::LocalSeed { .. } | ModeConfig::SignerOnly { .. }
         )
     }
 
     /// Whether this mode keeps `wallet.sqlite`.
     pub fn has_wallet(&self) -> bool {
-        self.signing_mode != SigningMode::SignerOnly
+        !matches!(self.mode, ModeConfig::SignerOnly { .. })
     }
 }
 
@@ -281,23 +564,23 @@ mod tests {
             schema_version: SCHEMA_VERSION,
             key_id: "main".into(),
             network: Network::Mainnet,
-            signing_mode: SigningMode::LocalSeed,
-            birthday_height: Some(2_650_000),
             created_at: "2026-10-20T10:00:00Z".into(),
             spend_pools: vec![Pool::Orchard, Pool::Transparent],
             receive_pools: vec![Pool::Orchard, Pool::Sapling, Pool::Transparent],
-            seed_format: Some(SEED_FORMAT_AGE_SCRYPT_V1.into()),
-            seed_fingerprint: Some("f0".repeat(32)),
-            device_version: None,
-            account_index: 0,
-            ufvk: None,
+            mode: ModeConfig::LocalSeed {
+                birthday_height: 2_650_000,
+                seed_format: SEED_FORMAT_AGE_SCRYPT_V1.into(),
+                seed_fingerprint: [0xf0; 32],
+                account_index: 0,
+            },
             label: Some("Main wallet".into()),
         }
     }
 
-    /// The JSON blocks in docs/architecture.md Data model §3 are the schema's documentation;
-    /// the full example must parse (the mode fragments are not complete
-    /// profiles and are checked by hand in the validation tests).
+    fn raw_local_seed() -> RawKeyProfile {
+        RawKeyProfile::from(&local_seed())
+    }
+
     #[test]
     fn data_model_example_parses_and_validates() {
         let doc = include_str!("../../../docs/architecture.md");
@@ -309,11 +592,10 @@ mod tests {
         let start = doc[section..].find("```json\n").expect("json block") + section + 8;
         let end = doc[start..].find("```").expect("closed") + start;
         let text = doc[start..end].replace("f0a1…", &"f0a1".repeat(16));
-        let p: KeyProfile = serde_json::from_str(&text).unwrap();
-        p.validate(Network::Mainnet, "main").unwrap();
-        assert_eq!(p.signing_mode, SigningMode::LocalSeed);
-        assert_eq!(p.birthday_height, Some(2_650_000));
-        assert_eq!(p.seed_format.as_deref(), Some(SEED_FORMAT_AGE_SCRYPT_V1));
+        let p = KeyProfile::parse_validated(&text, Network::Mainnet, "main").unwrap();
+        assert_eq!(p.signing_mode(), SigningMode::LocalSeed);
+        assert_eq!(p.birthday_height(), Some(2_650_000));
+        assert_eq!(p.seed_format(), Some(SEED_FORMAT_AGE_SCRYPT_V1));
     }
 
     #[test]
@@ -325,9 +607,8 @@ mod tests {
         p.save(&path).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
         assert!(!path.with_extension("json.tmp").exists());
-        let back = KeyProfile::load(&path).unwrap();
+        let back = KeyProfile::load_validated(&path, Network::Mainnet, "main").unwrap();
         assert_eq!(back, p);
-        // Optional fields are omitted rather than written as null.
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("null"), "{text}");
         assert!(!text.contains("device_version"), "{text}");
@@ -339,103 +620,124 @@ mod tests {
         let path = dir.path().join(PROFILE_FILE);
         std::fs::write(&path, "{\"schema_version\": 1, \"bogus\": 1}").unwrap();
         assert!(matches!(
-            KeyProfile::load(&path),
+            KeyProfile::load_validated(&path, Network::Mainnet, "main"),
             Err(ProfileError::Parse { .. })
         ));
         assert!(matches!(
-            KeyProfile::load(&dir.path().join("missing.json")),
+            KeyProfile::load_validated(&dir.path().join("missing.json"), Network::Mainnet, "main"),
             Err(ProfileError::Read { .. })
         ));
     }
 
     #[test]
     fn identity_checks() {
-        let p = local_seed();
-        p.validate(Network::Mainnet, "main").unwrap();
+        let p = raw_local_seed();
+        p.clone().into_validated(Network::Mainnet, "main").unwrap();
         assert!(matches!(
-            p.validate(Network::Testnet, "main"),
+            p.clone().into_validated(Network::Testnet, "main"),
             Err(ProfileError::NetworkMismatch { .. })
         ));
         assert!(matches!(
-            p.validate(Network::Mainnet, "other"),
+            p.clone().into_validated(Network::Mainnet, "other"),
             Err(ProfileError::KeyIdMismatch { .. })
         ));
         let mut newer = p.clone();
         newer.schema_version = SCHEMA_VERSION + 1;
         assert!(matches!(
-            newer.validate(Network::Mainnet, "main"),
+            newer.into_validated(Network::Mainnet, "main"),
             Err(ProfileError::SchemaTooNew { .. })
         ));
-        let mut bad_id = p.clone();
+        let mut bad_id = p;
         bad_id.key_id = "Main".into();
         assert!(matches!(
-            bad_id.validate(Network::Mainnet, "Main"),
+            bad_id.into_validated(Network::Mainnet, "Main"),
             Err(ProfileError::InvalidKeyId(_))
         ));
     }
 
     #[test]
     fn per_mode_rules() {
-        let base = local_seed();
+        let base = raw_local_seed();
 
         let mut no_birthday = base.clone();
         no_birthday.birthday_height = None;
-        assert!(no_birthday.validate(Network::Mainnet, "main").is_err());
+        assert!(
+            no_birthday
+                .into_validated(Network::Mainnet, "main")
+                .is_err()
+        );
 
         let mut bad_format = base.clone();
         bad_format.seed_format = Some("age-argon2".into());
-        assert!(bad_format.validate(Network::Mainnet, "main").is_err());
+        assert!(bad_format.into_validated(Network::Mainnet, "main").is_err());
 
         let mut no_fp = base.clone();
         no_fp.seed_fingerprint = None;
-        assert!(no_fp.validate(Network::Mainnet, "main").is_err());
+        assert!(no_fp.into_validated(Network::Mainnet, "main").is_err());
 
-        // signer-only: seed, no wallet, no birthday, no receive pools.
+        // signer-only
         let mut signer = base.clone();
         signer.signing_mode = SigningMode::SignerOnly;
         signer.birthday_height = None;
         signer.receive_pools.clear();
         signer.spend_pools = vec![Pool::Orchard, Pool::Sapling, Pool::Transparent];
-        signer.validate(Network::Mainnet, "main").unwrap();
-        assert!(!signer.has_wallet() && signer.has_seed_file());
-        let mut signer_with_birthday = signer.clone();
+        let valid_signer = signer
+            .clone()
+            .into_validated(Network::Mainnet, "main")
+            .unwrap();
+        assert!(!valid_signer.has_wallet() && valid_signer.has_seed_file());
+        let mut signer_with_birthday = signer;
         signer_with_birthday.birthday_height = Some(1);
         assert!(
             signer_with_birthday
-                .validate(Network::Mainnet, "main")
+                .into_validated(Network::Mainnet, "main")
                 .is_err()
         );
 
-        // watch-only: ufvk, no seed, no spend pools, no fingerprint needed.
+        // watch-only
         let mut watch = base.clone();
         watch.signing_mode = SigningMode::WatchOnly;
         watch.seed_format = None;
         watch.seed_fingerprint = None;
         watch.spend_pools.clear();
         watch.ufvk = Some("uview1x".into());
-        watch.validate(Network::Mainnet, "main").unwrap();
-        assert!(!watch.has_seed_file() && watch.has_wallet());
+        let valid_watch = watch
+            .clone()
+            .into_validated(Network::Mainnet, "main")
+            .unwrap();
+        assert!(!valid_watch.has_seed_file() && valid_watch.has_wallet());
         let mut watch_spends = watch.clone();
         watch_spends.spend_pools = vec![Pool::Orchard];
-        assert!(watch_spends.validate(Network::Mainnet, "main").is_err());
-        let mut watch_no_ufvk = watch.clone();
+        assert!(
+            watch_spends
+                .into_validated(Network::Mainnet, "main")
+                .is_err()
+        );
+        let mut watch_no_ufvk = watch;
         watch_no_ufvk.ufvk = None;
-        assert!(watch_no_ufvk.validate(Network::Mainnet, "main").is_err());
+        assert!(
+            watch_no_ufvk
+                .into_validated(Network::Mainnet, "main")
+                .is_err()
+        );
 
-        // keystone-qr: ufvk, device_version, fingerprint, no seed.
+        // keystone-qr
         let mut keystone = base.clone();
         keystone.signing_mode = SigningMode::KeystoneQr;
         keystone.seed_format = None;
         keystone.ufvk = Some("uview1x".into());
         keystone.device_version = Some("2.1.0".into());
         keystone.receive_pools = vec![Pool::Orchard, Pool::Transparent];
-        keystone.validate(Network::Mainnet, "main").unwrap();
+        keystone
+            .clone()
+            .into_validated(Network::Mainnet, "main")
+            .unwrap();
         keystone.device_version = None;
-        assert!(keystone.validate(Network::Mainnet, "main").is_err());
+        assert!(keystone.into_validated(Network::Mainnet, "main").is_err());
 
-        // Ironwood is the live shielded pool after NU6.3 (docs/decisions.md §2.3).
+        // Ironwood
         let mut ironwood = base;
         ironwood.spend_pools.push(Pool::Ironwood);
-        ironwood.validate(Network::Mainnet, "main").unwrap();
+        ironwood.into_validated(Network::Mainnet, "main").unwrap();
     }
 }

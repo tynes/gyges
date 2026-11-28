@@ -43,7 +43,7 @@ fn balance_send_and_shield_through_the_binaries() {
     send(&["--yes"]).code(5).stderr_has("insufficient funds");
 
     // Fund 1 ZEC transparent and confirm it.
-    fund_transparent(&n, &fx, 100_000_000);
+    fund_transparent(&n, &fx, "main", 100_000_000);
     let run = fx.gyges(&["-k", "main", "balance", "--json"]).run();
     assert_eq!(run.json()["total_spendable"], "100000000", "{run:?}");
 
@@ -234,12 +234,12 @@ fn balance_send_and_shield_through_the_binaries() {
 #[test]
 fn zip320_send_survives_a_daemon_crash() {
     let (n, mut fx, pw) = synced_key(10, TEX_CONFIG);
-    fund_transparent(&n, &fx, 200_000_000);
+    fund_transparent(&n, &fx, "main", 200_000_000);
     fx.gyges(&["-k", "main", "tx", "shield", "--yes"])
         .env("GYGES_PASSPHRASE_FILE", &pw)
         .ok();
     n.node.mine(2);
-    wait_spendable(&fx);
+    wait_spendable(&fx, "main");
 
     let tex_addr = burn_tex_address();
     let send = |extra: &[&str]| {
@@ -274,7 +274,7 @@ fn zip320_send_survives_a_daemon_crash() {
         n.node.mempool(),
         vec![gyges_chain::parse_display_hash(&s1).unwrap()]
     );
-    let row = wait_tex_state(&fx, &s1, "TEX_STATE_STEP1_BROADCAST");
+    let row = wait_tex_state(&fx, "main", &s1, "TEX_STATE_STEP1_BROADCAST");
     assert_eq!(row["step2_txid"], s2, "{row}");
     assert!(
         row["last_error"]
@@ -315,14 +315,14 @@ fn zip320_send_survives_a_daemon_crash() {
         },
     );
     n.node.mine(1);
-    let row = wait_tex_state(&fx, &s1, "TEX_STATE_STEP2_MINED");
+    let row = wait_tex_state(&fx, "main", &s1, "TEX_STATE_STEP2_MINED");
     assert_eq!(row["step2_txid"], s2, "{row}");
     assert_eq!(row["amount"], "50000000", "{row}");
     assert_eq!(row["recipient"], tex_addr, "{row}");
     fx.gyges(&["-k", "main", "tx", "resume", &s1])
         .code(6)
         .stderr_has("nothing to resume");
-    wait_spendable(&fx);
+    wait_spendable(&fx, "main");
     let b = fx.gyges(&["-k", "main", "balance", "--json"]).run().json();
     let ironwood = pool_spendable(&b, "POOL_IRONWOOD").expect("ironwood spendable");
     assert!(
@@ -449,7 +449,7 @@ fn addresses_notes_and_history_through_the_binaries() {
     assert_eq!(run.stdout, "no transactions\n");
 
     // Fund, then shield.
-    fund_transparent(&n, &fx, 100_000_000);
+    fund_transparent(&n, &fx, "main", 100_000_000);
     let run = fx.gyges(&["-k", "main", "notes", "--json"]).run();
     let v = run.json();
     let notes = v["notes"].as_array().unwrap();
@@ -497,7 +497,7 @@ fn addresses_notes_and_history_through_the_binaries() {
         .code(6);
 
     // The scan catches up with the shield: spent UTXO, Ironwood note.
-    wait_spendable(&fx);
+    wait_spendable(&fx, "main");
     let v = poll_until(
         Duration::from_secs(30),
         Duration::from_millis(200),

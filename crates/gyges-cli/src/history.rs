@@ -11,11 +11,10 @@ use gyges_proto::v1::{
 };
 
 use crate::amount::format_zec;
-use crate::balance::pool_name;
 use crate::client::Ctx;
+use crate::display::{output_recipient_label, pool_name, tex_state_name, tx_status_name};
 use crate::exit::CliError;
 use crate::output::format_unix;
-use crate::tx::tex_state_name;
 
 #[derive(Debug, Clone, Args)]
 pub struct ListArgs {
@@ -66,19 +65,6 @@ pub async fn status(ctx: &Ctx, args: StatusArgs) -> Result<(), CliError> {
     ctx.print(&resp, || format!("{}\n", render_status(&resp)))
 }
 
-/// The CLI spelling of a status (docs/interface.md CLI §2.5).
-pub fn status_name(s: TransactionStatus) -> &'static str {
-    match s {
-        TransactionStatus::Unspecified => "unknown",
-        TransactionStatus::AwaitingSignature => "awaiting-signature",
-        TransactionStatus::Pending => "pending",
-        TransactionStatus::Mined => "mined",
-        TransactionStatus::Expired => "expired",
-        TransactionStatus::Failed => "failed",
-        TransactionStatus::TexPending => "tex-pending",
-    }
-}
-
 /// One line for `tx status`.
 pub fn render_status(r: &GetTransactionStatusResponse) -> String {
     let mut s = match r.status() {
@@ -94,7 +80,7 @@ pub fn render_status(r: &GetTransactionStatusResponse) -> String {
         }
         TransactionStatus::Expired => "expired: it can no longer be mined".to_string(),
         TransactionStatus::Failed => "failed; see `gyges tx sessions`".to_string(),
-        other => status_name(other).to_string(),
+        other => tx_status_name(other).to_string(),
     };
     if r.source() == StatusSource::Unspecified && r.status() == TransactionStatus::Mined {
         s.push_str(" (the node no longer holds it; height from the wallet's scan)");
@@ -126,19 +112,13 @@ fn render_one(s: &mut String, t: &TransactionSummary) {
     let _ = writeln!(
         s,
         "{when:<21} {:<19} {height:>8} {:>18} {:>12} {}",
-        status_name(t.status()),
+        tx_status_name(t.status()),
         format_zec(t.net_value),
         format_zec(t.fee),
         t.txid
     );
     for o in t.outputs.iter().filter(|o| !o.is_change) {
-        let to = if o.is_ephemeral {
-            "ephemeral".to_string()
-        } else if o.address.is_empty() {
-            "(this wallet)".to_string()
-        } else {
-            o.address.clone()
-        };
+        let to = output_recipient_label(o.is_ephemeral, &o.address);
         let _ = write!(
             s,
             "    -> {:<12} {:>18} {to}",

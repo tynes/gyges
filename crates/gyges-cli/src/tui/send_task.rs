@@ -1,27 +1,28 @@
 //! The send's own connection: the dry run, then the real `SendTransaction`
 //! / `ShieldFunds` stream and the answers to its `SignatureRequired`.
 //!
-//! The passphrase goes to `UnlockKey { session_id }` on the connection that
-//! holds the paused stream (interface.md API §6.2): a clone of the client
-//! shares its HTTP/2 connection. The connection closes when the send ends,
-//! so no unlock outlives it (API §6.3).
+//! Shares all protocol, retry, abort, and camera-scan logic with the CLI via
+//! [`crate::send_flow`] and [`crate::keystone`].
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use gyges_proto::v1::gyges_client::GygesClient;
-use gyges_proto::v1::{
-    AbortSigningSessionRequest, CompleteKeystoneSignRequest, ErrorReason, SendEvent, SignatureKind,
-    SignatureRequired, UnlockKeyRequest, UnlockScope, send_event,
-};
+use gyges_proto::v1::{SignatureKind, SignatureRequired, send_event};
 use tokio::sync::mpsc;
 use tonic::transport::Channel;
 
 use crate::client::Ctx;
 use crate::exit::CliError;
+use crate::keystone::{ScanError, scan_with_progress};
+use crate::send_flow::{
+    KEYSTONE_ATTEMPTS, KeystoneAttempt, PASSPHRASE_ATTEMPTS, UnlockAttempt, abort_session,
+    extract_proposal, left_open_hint, open_stream, try_complete_keystone, try_unlock_session,
+};
 
 use super::app::Event;
-use super::send::{ANSWER_ATTEMPTS, Flow, PASSPHRASE_ATTEMPTS, SendReply, SendSpec, SendUpdate};
+use super::send::{SendReply, SendSpec, SendUpdate};
 
 type Tx = mpsc::UnboundedSender<Event>;
 
@@ -33,18 +34,6 @@ fn update(tx: &Tx, id: u64, u: SendUpdate) {
     let _ = tx.send(Event::Send { id, update: u });
 }
 
-async fn open(
-    c: &mut GygesClient<Channel>,
-    spec: &SendSpec,
-    dry_run: bool,
-) -> Result<tonic::Streaming<SendEvent>, String> {
-    let r = match spec.flow {
-        Flow::Send => c.send_transaction(spec.send_request(dry_run)).await,
-        Flow::Shield => c.shield_funds(spec.shield_request(dry_run)).await,
-    };
-    Ok(r.map_err(msg)?.into_inner())
-}
-
 /// The dry run, on a connection that closes with it.
 pub fn dry_run(ctx: &Ctx, tx: &Tx, id: u64, spec: SendSpec) {
     let ctx = ctx.clone();
@@ -52,13 +41,10 @@ pub fn dry_run(ctx: &Ctx, tx: &Tx, id: u64, spec: SendSpec) {
     tokio::spawn(async move {
         let result = async {
             let mut conn = ctx.connect().await.map_err(|e| e.message())?;
-            let mut stream = open(&mut conn.client, &spec, true).await?;
-            while let Some(ev) = stream.message().await.map_err(msg)? {
-                if let Some(send_event::Event::Proposed(p)) = ev.event {
-                    return Ok(p);
-                }
-            }
-            Err("the daemon ended the dry run without a proposal".to_string())
+            let mut stream = open_stream(&mut conn.client, spec.to_request(true))
+                .await
+                .map_err(|e| e.message())?;
+            extract_proposal(&mut stream).await.map_err(|e| e.message())
         }
         .await;
         update(&tx, id, SendUpdate::DryRun(result));
@@ -87,7 +73,9 @@ async fn run(
     let mut conn = ctx.connect().await.map_err(|e| e.message())?;
     // Same channel, same connection: what the paused stream needs.
     let mut side = conn.client.clone();
-    let mut stream = open(&mut conn.client, spec, false).await?;
+    let mut stream = open_stream(&mut conn.client, spec.to_request(false))
+        .await
+        .map_err(|e| e.message())?;
     while let Some(ev) = stream.message().await.map_err(msg)? {
         match ev.event {
             Some(send_event::Event::Proposed(_)) | None => {}
@@ -129,14 +117,6 @@ async fn run(
     Ok(())
 }
 
-async fn abort(c: &mut GygesClient<Channel>, session_id: &str) {
-    let _ = c
-        .abort_signing_session(AbortSigningSessionRequest {
-            session_id: session_id.to_string(),
-        })
-        .await;
-}
-
 async fn passphrase(
     c: &mut GygesClient<Channel>,
     tx: &Tx,
@@ -156,48 +136,39 @@ async fn passphrase(
         match replies.recv().await {
             Some(SendReply::Passphrase(secret)) => {
                 attempt += 1;
-                let result = c
-                    .unlock_key(UnlockKeyRequest {
-                        key_id: req.key_id.clone(),
-                        passphrase: secret.expose().to_string(),
-                        ttl_secs: 0,
-                        session_id: req.session_id.clone(),
-                        scope: UnlockScope::Unspecified as i32,
-                    })
-                    .await;
-                drop(secret);
-                match result {
-                    Ok(_) => return Ok(()),
-                    Err(s) => {
-                        let err = CliError::from_status(s);
-                        // Too soon after a wrong one (the per-key back-off,
-                        // API §6.3): nothing was checked, so it is no attempt.
-                        if let CliError::Daemon(e) = &err
-                            && e.reason() == ErrorReason::RateLimited
-                        {
-                            attempt -= 1;
-                            update(tx, id, SendUpdate::PassphraseRefused(err.message()));
-                            continue;
-                        }
-                        let wrong = matches!(&err, CliError::Daemon(e) if e.reason() == ErrorReason::InvalidPassphrase);
-                        if wrong && attempt < PASSPHRASE_ATTEMPTS {
-                            update(
-                                tx,
-                                id,
-                                SendUpdate::PassphraseRefused(format!(
-                                    "wrong passphrase ({attempt} of {PASSPHRASE_ATTEMPTS})"
-                                )),
-                            );
-                            continue;
-                        }
-                        abort(c, &req.session_id).await;
-                        return Err(err.message());
+                match try_unlock_session(
+                    c,
+                    &req.key_id,
+                    &req.session_id,
+                    secret.into_zeroizing(),
+                    attempt,
+                    PASSPHRASE_ATTEMPTS,
+                )
+                .await
+                {
+                    UnlockAttempt::Unlocked => return Ok(()),
+                    UnlockAttempt::RateLimited(err) => {
+                        attempt -= 1;
+                        update(tx, id, SendUpdate::PassphraseRefused(err.message()));
                     }
+                    UnlockAttempt::WrongPassphrase {
+                        attempt,
+                        max_attempts,
+                    } => {
+                        update(
+                            tx,
+                            id,
+                            SendUpdate::PassphraseRefused(format!(
+                                "wrong passphrase ({attempt} of {max_attempts})"
+                            )),
+                        );
+                    }
+                    UnlockAttempt::Failed(err) => return Err(err.message()),
                 }
             }
             Some(SendReply::Keystone(_)) => {}
             Some(SendReply::Cancel) | None => {
-                abort(c, &req.session_id).await;
+                abort_session(c, &req.session_id).await;
                 return Err("cancelled: nothing was signed".into());
             }
         }
@@ -214,7 +185,8 @@ async fn keystone(
     let session_id = req.session_id.clone();
     let left_open = || {
         format!(
-            "the Keystone session is left open: complete it with `gyges pczt qr-import --session {session_id}` (frames again: `gyges pczt qr-export --session {session_id}`)"
+            "the Keystone session is left open: {}",
+            left_open_hint(&session_id)
         )
     };
     update(tx, id, SendUpdate::NeedKeystone(Box::new(req)));
@@ -223,25 +195,15 @@ async fn keystone(
         match replies.recv().await {
             Some(SendReply::Keystone(payload)) => {
                 attempt += 1;
-                let result = c
-                    .complete_keystone_sign(CompleteKeystoneSignRequest {
-                        session_id: session_id.clone(),
-                        payload,
-                    })
-                    .await;
-                match result {
-                    Ok(_) => return Ok(()),
-                    Err(s) => {
-                        let err = CliError::from_status(s);
-                        match &err {
-                            CliError::Daemon(e)
-                                if e.reason() == ErrorReason::HardwareSigner
-                                    && attempt < ANSWER_ATTEMPTS =>
-                            {
-                                update(tx, id, SendUpdate::KeystoneRefused(e.detail.clone()));
-                            }
-                            _ => return Err(format!("{}; {}", err.message(), left_open())),
-                        }
+                match try_complete_keystone(c, &session_id, payload, attempt, KEYSTONE_ATTEMPTS)
+                    .await
+                {
+                    KeystoneAttempt::Completed => return Ok(()),
+                    KeystoneAttempt::Refused { detail, .. } => {
+                        update(tx, id, SendUpdate::KeystoneRefused(detail));
+                    }
+                    KeystoneAttempt::Failed(err) => {
+                        return Err(format!("{}; {}", err.message(), left_open()));
                     }
                 }
             }
@@ -252,37 +214,29 @@ async fn keystone(
 }
 
 /// Read the device's answer with the first camera until `stop` is set.
-/// Progress and the answer come back as events.
-#[cfg(feature = "camera")]
-pub fn scan(tx: &Tx, answer: &'static str, request: Vec<u8>, stop: Arc<AtomicBool>) {
+/// Progress and the answer come back as events tagged with `id`.
+pub fn scan(tx: &Tx, id: u64, answer: &'static str, request: Vec<u8>, stop: Arc<AtomicBool>) {
     let tx = tx.clone();
     tokio::task::spawn_blocking(move || {
-        let result = (|| {
-            let mut camera = gyges_qr::camera::Camera::open(None).map_err(|e| e.to_string())?;
-            let progress_tx = tx.clone();
-            gyges_qr::scan_answer(
-                &mut camera,
-                answer,
-                Some(request),
-                std::time::Duration::from_secs(120),
-                || stop.load(Ordering::Relaxed),
-                |p| {
-                    let _ = progress_tx.send(Event::ScanProgress(p.fragments));
-                },
-            )
-            .map_err(|e| e.to_string())
-        })();
+        let progress_tx = tx.clone();
+        let outcome = scan_with_progress(
+            None,
+            answer,
+            request,
+            Duration::from_secs(120),
+            &stop,
+            |_| {},
+            |fragments| {
+                let _ = progress_tx.send(Event::ScanProgress { id, fragments });
+            },
+        );
         if !stop.load(Ordering::Relaxed) {
-            let _ = tx.send(Event::Scanned(result));
+            let result = match outcome {
+                Ok(cbor) => Ok(cbor),
+                Err(ScanError::Stopped) => return,
+                Err(ScanError::Other(e)) => Err(e),
+            };
+            let _ = tx.send(Event::Scanned { id, result });
         }
     });
-}
-
-/// This build has no camera.
-#[cfg(not(feature = "camera"))]
-pub fn scan(tx: &Tx, _answer: &'static str, _request: Vec<u8>, stop: Arc<AtomicBool>) {
-    let _ = stop.load(Ordering::Relaxed);
-    let _ = tx.send(Event::Scanned(Err(
-        "this gyges was built without the camera (`--features camera`)".into(),
-    )));
 }

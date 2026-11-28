@@ -139,14 +139,14 @@ pub fn level_name(l: LogLevel) -> &'static str {
 }
 
 fn level_span(l: LogLevel) -> Span<'static> {
-    match l {
-        LogLevel::Error => Span::styled("ERROR", bad().add_modifier(Modifier::BOLD)),
-        LogLevel::Warn => Span::styled(" WARN", warn()),
-        LogLevel::Info => Span::styled(" INFO", ok()),
-        LogLevel::Debug => Span::styled("DEBUG", dim()),
-        LogLevel::Trace => Span::styled("TRACE", dim()),
-        LogLevel::Unspecified => Span::styled("    ?", dim()),
-    }
+    let tag = crate::display::log_level_tag(l).unwrap_or("    ?");
+    let style = match l {
+        LogLevel::Error => bad().add_modifier(Modifier::BOLD),
+        LogLevel::Warn => warn(),
+        LogLevel::Info => ok(),
+        LogLevel::Debug | LogLevel::Trace | LogLevel::Unspecified => dim(),
+    };
+    Span::styled(tag, style)
 }
 
 /// `HH:MM:SS.mmm` (UTC) from Unix milliseconds.

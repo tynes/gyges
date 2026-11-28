@@ -83,6 +83,20 @@ impl Home {
     pub fn key_dir(&self, network: Network, key_id: &str) -> PathBuf {
         self.keys_dir(network).join(key_id)
     }
+
+    pub fn fallback_trust_path(&self, network: Network) -> PathBuf {
+        self.network_dir(network).join("fallback_trust.json")
+    }
+}
+
+/// Path to a key's open backfill marker inside its directory.
+pub fn key_backfill_path(key_dir: &Path) -> PathBuf {
+    key_dir.join("backfill.json")
+}
+
+/// Path to a key's transparent recovery report inside its directory.
+pub fn key_recovery_report_path(key_dir: &Path) -> PathBuf {
+    key_dir.join("transparent_recovery.json")
 }
 
 /// The user's home directory, if the platform knows it.

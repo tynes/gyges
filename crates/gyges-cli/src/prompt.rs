@@ -81,6 +81,19 @@ impl Prompter {
         Ok(first)
     }
 
+    /// Always prompt on the terminal, ignoring `--passphrase-fd` and
+    /// `GYGES_PASSPHRASE_FILE` (used by `key export-seed`).
+    pub fn passphrase_prompt_only(&self, prompt: &str) -> Result<Zeroizing<String>, CliError> {
+        if !self.interactive() {
+            return Err(CliError::confirmation_required(format!(
+                "{prompt} needs an interactive terminal"
+            )));
+        }
+        Ok(Zeroizing::new(rpassword::prompt_password(format!(
+            "{prompt}: "
+        ))?))
+    }
+
     /// A hidden single-line input (mnemonics), or an error when there is no
     /// terminal.
     pub fn hidden_line(&self, prompt: &str) -> Result<Zeroizing<String>, CliError> {

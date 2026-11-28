@@ -16,14 +16,16 @@
 //! row leaves `awaiting-signature` with a conditional update before
 //! anything is extracted.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use gyges_core::db::sessions::{self, KeystoneRow, Protocol, SessionRow, SessionState};
-use gyges_core::keystone::{self as core_keystone, DeviceRequest};
+use gyges_core::db::sessions::{self, KeystoneRow, SessionKind, SessionRow, SessionState};
+use gyges_core::keystone::{
+    self as core_keystone, DeviceAnswer, DeviceRequest, DeviceRequestKind, KeystoneProtocol,
+};
 use gyges_core::profile::unix_now;
 use gyges_core::registry::Wallet;
-use gyges_core::tx::{self as core_tx, Expected, TxError};
+use gyges_core::tx::{self as core_tx, Expected};
 use gyges_core::{KeyEntry, SigningMode, pczt_io};
 use gyges_proto::v1::{
     self, CompleteKeystoneSignRequest, CompleteKeystoneSignResponse, ErrorReason, GygesError,
@@ -36,11 +38,11 @@ use tokio::sync::{mpsc, oneshot};
 use tonic::Status;
 use zcash_protocol::TxId;
 
-use crate::broadcast::{self, broadcast_route, connected_chain};
+use crate::broadcast::{self, VerifyOutcome, broadcast_route, connected_chain};
 use crate::errors::{ForKey, tx_error};
 use crate::keys::AUDIT_TARGET;
 use crate::service::DaemonState;
-use crate::sessions::{leave_awaiting, set_session_state};
+use crate::sessions::leave_awaiting;
 use crate::tx::{self, Prepared};
 use crate::{wallet_rpc, with_wallet};
 
@@ -51,14 +53,14 @@ type Outcome = Result<TxId, GygesError>;
 #[derive(Default)]
 pub(crate) struct KeystoneHub {
     waiters: Mutex<BTreeMap<String, oneshot::Sender<Outcome>>>,
-    completing: Mutex<BTreeSet<String>>,
+    completing: crate::InFlightSet<String>,
 }
 
 impl std::fmt::Debug for KeystoneHub {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("KeystoneHub")
             .field("waiters", &crate::lock(&self.waiters).len())
-            .field("completing", &crate::lock(&self.completing).len())
+            .field("completing", &self.completing.len())
             .finish()
     }
 }
@@ -83,31 +85,15 @@ impl KeystoneHub {
 
     /// Claim `session_id` for one completion; `None` when another is
     /// running. Released when the guard drops.
-    fn claim(self: &Arc<Self>, session_id: &str) -> Option<Claim> {
-        crate::lock(&self.completing)
-            .insert(session_id.to_string())
-            .then(|| Claim {
-                hub: self.clone(),
-                session_id: session_id.to_string(),
-            })
+    fn claim(&self, session_id: &str) -> Option<crate::InFlightClaim<String>> {
+        self.completing.claim(session_id.to_string())
     }
 }
 
-struct Claim {
-    hub: Arc<KeystoneHub>,
-    session_id: String,
-}
-
-impl Drop for Claim {
-    fn drop(&mut self) {
-        crate::lock(&self.hub.completing).remove(&self.session_id);
-    }
-}
-
-fn kind_of(protocol: Protocol) -> SignatureKind {
+fn kind_of(protocol: KeystoneProtocol) -> SignatureKind {
     match protocol {
-        Protocol::KeystoneBatch => SignatureKind::KeystoneBatch,
-        _ => SignatureKind::KeystoneSinglePczt,
+        KeystoneProtocol::Batch => SignatureKind::KeystoneBatch,
+        KeystoneProtocol::Pczt => SignatureKind::KeystoneSinglePczt,
     }
 }
 
@@ -121,11 +107,16 @@ fn status_of(state: SessionState) -> SessionStatus {
 }
 
 /// A persisted Keystone session as the API shows it.
-fn proto_session(key_id: &str, row: &SessionRow, payload: Vec<u8>) -> SigningSession {
+fn proto_session(
+    key_id: &str,
+    row: &SessionRow,
+    protocol: KeystoneProtocol,
+    payload: Vec<u8>,
+) -> SigningSession {
     SigningSession {
         session_id: row.session_id.clone(),
         key_id: key_id.to_string(),
-        kind: kind_of(row.protocol) as i32,
+        kind: kind_of(protocol) as i32,
         purpose: SessionPurpose::Send as i32,
         status: status_of(row.state) as i32,
         created_at: row.created_at,
@@ -138,7 +129,7 @@ fn proto_session(key_id: &str, row: &SessionRow, payload: Vec<u8>) -> SigningSes
 }
 
 /// Mark a row expired once its time is up. `true` when it was.
-fn expire_if_due(wallet: &mut Wallet, row: &SessionRow) -> Result<bool, TxError> {
+fn expire_if_due(wallet: &mut Wallet, row: &SessionRow) -> Result<bool, gyges_core::db::DbError> {
     if row.state != SessionState::AwaitingSignature || row.expires_at > unix_now() {
         return Ok(false);
     }
@@ -157,20 +148,21 @@ fn key_sessions(
     wallet: &mut Wallet,
     key_id: &str,
     include_finished: bool,
-) -> Result<Vec<SigningSession>, TxError> {
+) -> Result<Vec<SigningSession>, gyges_core::db::DbError> {
     let mut out = Vec::new();
     for mut row in sessions::list(wallet, true)? {
-        if !row.protocol.is_keystone() {
+        let SessionKind::Keystone(ks) = &row.kind else {
             continue;
-        }
+        };
+        let protocol = ks.protocol();
+        let payload = ks.payload.clone();
         if expire_if_due(wallet, &row)? {
             row.state = SessionState::Expired;
         }
         if !include_finished && row.state != SessionState::AwaitingSignature {
             continue;
         }
-        let payload = row.keystone.take().map(|k| k.payload).unwrap_or_default();
-        out.push(proto_session(key_id, &row, payload));
+        out.push(proto_session(key_id, &row, protocol, payload));
     }
     Ok(out)
 }
@@ -181,7 +173,7 @@ fn keystone_keys(state: &DaemonState, key_id: &str) -> Vec<Arc<KeyEntry>> {
         .registry
         .list()
         .into_iter()
-        .filter(|k| k.profile().signing_mode == SigningMode::KeystoneQr)
+        .filter(|k| k.profile().signing_mode() == SigningMode::KeystoneQr)
         .filter(|k| key_id.is_empty() || k.key_id() == key_id)
         .collect()
 }
@@ -224,9 +216,14 @@ async fn find(
 ) -> Result<Option<(Arc<KeyEntry>, SessionRow, KeystoneRow)>, Status> {
     for key in keystone_keys(state, "") {
         let sid = session_id.to_string();
-        let found = wallet_rpc(&key, move |w| {
-            // Split off the device-side half; a file session has none.
-            Ok(sessions::get(w, &sid)?.and_then(|mut row| row.keystone.take().map(|ks| (row, ks))))
+        let found = crate::read_rpc(&key, move |w| {
+            Ok::<_, gyges_core::db::DbError>(sessions::get(w, &sid)?.and_then(|mut row| {
+                let kind = std::mem::replace(&mut row.kind, SessionKind::File);
+                match kind {
+                    SessionKind::File => None,
+                    SessionKind::Keystone(ks) => Some((row, ks)),
+                }
+            }))
         })
         .await?;
         if let Some((row, ks)) = found {
@@ -268,7 +265,7 @@ pub(crate) async fn abort(
         );
         tracing::info!(target: AUDIT_TARGET, key_id = kid, event = "session_aborted");
     }
-    Ok(Some(proto_session(&kid, &row, ks.payload)))
+    Ok(Some(proto_session(&kid, &row, ks.protocol(), ks.payload)))
 }
 
 /// Step 5 of the send pipeline for a Keystone key: persist the session,
@@ -292,9 +289,16 @@ pub(crate) async fn await_device(
     let ttl = state.config.vault.signing_session_ttl;
     let now = unix_now();
     let expires_at = now.saturating_add(i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX));
+    let protocol = request.protocol();
     let row = SessionRow {
         session_id: session_id.clone(),
-        protocol: request.protocol,
+        kind: SessionKind::Keystone(KeystoneRow {
+            kind: request.kind,
+            pczt: pczt_io::serialize(proven).for_key(&key_id)?,
+            payload: request.payload.clone(),
+            via_tor,
+            expiry_height: summary.expiry_height,
+        }),
         state: SessionState::AwaitingSignature,
         created_at: now,
         expires_at,
@@ -302,28 +306,21 @@ pub(crate) async fn await_device(
         expected: expected.to_json(),
         txid: None,
         last_error: None,
-        keystone: Some(KeystoneRow {
-            pczt: pczt_io::serialize(proven).for_key(&key_id)?,
-            payload: request.payload.clone(),
-            request_id: request.request_id.clone(),
-            via_tor,
-            expiry_height: summary.expiry_height,
-        }),
     };
     // Registered before the row exists, so a completion that races the
     // event below still finds the stream.
     let rx = state.keystone.wait(&session_id);
-    wallet_rpc(key, move |w| Ok(sessions::insert(w, &row)?)).await?;
+    wallet_rpc(key, move |w| sessions::insert(w, &row)).await?;
     tracing::info!(target: AUDIT_TARGET, key_id, event = "session_created");
     tracing::info!(
         key_id,
         session_id,
-        protocol = request.protocol.as_str(),
+        protocol = protocol.as_str(),
         "awaiting the Keystone"
     );
     let required = SignatureRequired {
         key_id: key_id.clone(),
-        kind: kind_of(request.protocol) as i32,
+        kind: kind_of(protocol) as i32,
         session_id: session_id.clone(),
         expires_at,
         payload: request.payload,
@@ -362,6 +359,10 @@ pub(crate) async fn await_device(
             }
         },
         () = tx.closed() => {
+            state.keystone.forget(&session_id);
+            Ok(None)
+        }
+        () = state.stopped() => {
             state.keystone.forget(&session_id);
             Ok(None)
         }
@@ -439,20 +440,21 @@ pub(crate) async fn complete_keystone_sign(
         let sid = session_id.clone();
         let error = typed(ErrorReason::HardwareSigner, detail.clone());
         async move {
-            let _ = with_wallet(&key, move |w| {
-                sessions::note_error(w, &sid, &detail).map_err(TxError::from)
-            })
-            .await;
+            let _ = with_wallet(&key, move |w| sessions::note_error(w, &sid, &detail)).await;
             error.into_status()
         }
     };
     let proven = pczt_io::parse(&ks.pczt).for_key(&key_id)?;
-    let signed = match core_keystone::apply_answer(
-        row.protocol,
-        proven,
-        ks.request_id.as_deref(),
-        req.payload,
-    ) {
+    let answer = match &ks.kind {
+        DeviceRequestKind::Batch { request_id } => DeviceAnswer::Batch {
+            request_id,
+            payload: req.payload,
+        },
+        DeviceRequestKind::Pczt => DeviceAnswer::Pczt {
+            payload: req.payload,
+        },
+    };
+    let signed = match core_keystone::apply_answer(proven, answer) {
         Ok(p) => p,
         Err(e) => return Err(refuse(e.to_string()).await),
     };
@@ -476,44 +478,59 @@ pub(crate) async fn complete_keystone_sign(
         .await);
     }
     let expected = Expected::from_json(&row.expected).for_key(&key_id)?;
-    let verified = match broadcast::verified(&state, &key, signed, expected).await? {
-        Ok(p) => p,
-        Err(e) => {
-            return Err(refuse(format!(
-                "the signed transaction differs from the approved one: {e}"
-            ))
-            .await);
-        }
-    };
 
-    // Claim the row for good, then extract, record and broadcast.
-    let claimed = leave_awaiting(&key, &session_id, SessionState::Signed, None)
-        .await
-        .for_key(&key_id)?;
-    if !claimed {
-        return Err(not_found(
-            "the Keystone session was aborted or completed meanwhile",
-        ));
+    // Verify against the approved proposal, claim the session row, and
+    // extract/store the transaction under a single wallet lock.
+    enum FinalizeOutcome {
+        Extracted(TxId, Vec<u8>),
+        Refused(String),
+        NotClaimed,
+        ExtractFailed(GygesError),
     }
+
+    let params = state.registry.params();
     let provers = state.provers.clone();
-    let extracted = with_wallet(&key, move |w| {
-        core_tx::extract_and_store(w, verified, &provers)
+    let sid = session_id.clone();
+    let kid = key_id.clone();
+    let finalized = wallet_rpc(&key, move |w| -> Result<FinalizeOutcome, Status> {
+        let verified = match broadcast::verify_in_wallet(&params, w, signed, &expected)
+            .for_key(&kid)?
+        {
+            VerifyOutcome::Verified(p) => *p,
+            VerifyOutcome::Rejected(e) => {
+                let detail = format!("the signed transaction differs from the approved one: {e}");
+                let _ = sessions::note_error(w, &sid, &detail);
+                return Ok(FinalizeOutcome::Refused(detail));
+            }
+        };
+        let claimed =
+            sessions::leave_awaiting(w, &sid, SessionState::Signed, None).for_key(&kid)?;
+        if !claimed {
+            return Ok(FinalizeOutcome::NotClaimed);
+        }
+        match core_tx::extract_and_store(w, verified, &provers) {
+            Ok((txid, raw)) => Ok(FinalizeOutcome::Extracted(txid, raw)),
+            Err(e) => {
+                let error = tx_error(e, &kid).with_session(&sid);
+                let _ =
+                    sessions::set_state(w, &sid, SessionState::Signed, None, Some(&error.detail));
+                Ok(FinalizeOutcome::ExtractFailed(error))
+            }
+        }
     })
-    .await;
-    let (txid, raw) = match extracted {
-        Ok(t) => t,
-        Err(e) => {
-            // Claimed but not recorded: say so on the row and to the stream,
-            // which would otherwise wait for an answer that already came.
-            let error = tx_error(e, &key_id).with_session(&session_id);
-            let _ = set_session_state(
-                &key,
-                &session_id,
-                SessionState::Signed,
-                None,
-                Some(&error.detail),
-            )
-            .await;
+    .await?;
+
+    let (txid, raw) = match finalized {
+        FinalizeOutcome::Extracted(txid, raw) => (txid, raw),
+        FinalizeOutcome::Refused(detail) => {
+            return Err(typed(ErrorReason::HardwareSigner, detail).into_status());
+        }
+        FinalizeOutcome::NotClaimed => {
+            return Err(not_found(
+                "the Keystone session was aborted or completed meanwhile",
+            ));
+        }
+        FinalizeOutcome::ExtractFailed(error) => {
             state.keystone.notify(&session_id, Err(error.clone()));
             return Err(error.into_status());
         }
@@ -528,7 +545,7 @@ pub(crate) async fn complete_keystone_sign(
     let mut done = row;
     done.state = SessionState::Broadcast;
     Ok(CompleteKeystoneSignResponse {
-        session: Some(proto_session(&key_id, &done, ks.payload)),
+        session: Some(proto_session(&key_id, &done, ks.protocol(), ks.payload)),
         result: Some(complete_keystone_sign_response::Result::Broadcast(
             TxidList {
                 txids: vec![txid.to_string()],

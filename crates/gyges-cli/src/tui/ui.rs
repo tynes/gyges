@@ -18,13 +18,12 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Clear, List, ListItem, Paragraph, Row, Table, Tabs, Wrap};
 
 use crate::amount::format_zec;
-use crate::balance::pool_name;
-use crate::key::mode_name;
+use crate::display::{mode_name, pool_name};
 use crate::output::format_unix;
 use crate::sync::state_word;
 
 use super::addresses::{self, Modal};
-use super::app::{App, Daemon, Level, Tab};
+use super::app::{App, Daemon, Level, Overlay, Tab};
 use super::{endpoints, lists, logs};
 
 /// Width of the wallet list.
@@ -47,7 +46,7 @@ pub fn key_style() -> Style {
 }
 
 pub fn draw(f: &mut Frame, app: &App) {
-    let agent_rows = app.agent.height(f.area().height);
+    let agent_rows = app.agent.height(f.area().height, app.agent_focused());
     let [header, body, agent_bar, footer] = Layout::vertical([
         Constraint::Length(2),
         Constraint::Min(0),
@@ -55,7 +54,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         Constraint::Length(1),
     ])
     .areas(f.area());
-    super::agent::draw(f, agent_bar, &app.agent);
+    super::agent::draw(f, agent_bar, &app.agent, app.agent_focused());
     draw_header(f, header, app);
     match &app.daemon {
         Daemon::Connecting => draw_notice(f, body, "Connecting to gygesd…", dim()),
@@ -71,18 +70,16 @@ pub fn draw(f: &mut Frame, app: &App) {
     // Overlays are drawn whatever the poller last saw: keys go to an open
     // overlay, and a send runs on a connection of its own, so a missed poll
     // must not hide the field being typed into.
-    match &app.modal {
-        Some(Modal::Qr) => addresses::draw_qr_modal(f, body, app),
-        Some(Modal::NewAddress { label, busy, error }) => {
+    match &app.overlay {
+        Overlay::Receive(Modal::Qr) => addresses::draw_qr_modal(f, body, app),
+        Overlay::Receive(Modal::NewAddress { label, busy, error }) => {
             addresses::draw_new_modal(f, body, label, *busy, error.as_deref())
         }
-        None => {}
-    }
-    if let Some(stage) = &app.send {
-        super::send::draw(f, body, stage);
+        Overlay::Send(stage) => super::send_ui::draw(f, body, stage),
+        Overlay::None | Overlay::Agent | Overlay::Help => {}
     }
     draw_toasts(f, body, app);
-    if app.help {
+    if app.is_help() {
         draw_help(f, f.area());
     }
 }
@@ -277,7 +274,6 @@ fn lock_word(k: &KeySummary) -> Span<'static> {
         SigningMode::WatchOnly => Span::styled("view only", dim()),
         SigningMode::KeystoneQr => Span::styled("Keystone", dim()),
         _ if k.locked => Span::styled("locked", dim()),
-        _ if k.unlock_expires_at > 0 => Span::styled("UNLOCKED", warn()),
         _ => Span::styled("UNLOCKED", warn()),
     }
 }
@@ -370,20 +366,6 @@ fn draw_main(f: &mut Frame, area: Rect, app: &App) {
     }
 }
 
-/// A reason the selected key has no wallet data to show, if there is one.
-fn no_wallet_reason(app: &App, k: &KeySummary) -> Option<&'static str> {
-    if app.airgapped() {
-        Some(
-            "Air-gapped daemon: balances, notes and history are not served. \
-             Signing works through `gyges pczt`.",
-        )
-    } else if k.signing_mode() == SigningMode::SignerOnly {
-        Some("signer-only profile: there is no wallet database to read.")
-    } else {
-        None
-    }
-}
-
 fn draw_overview(f: &mut Frame, area: Rect, app: &App) {
     let block = Block::bordered().title(" Overview ");
     let Some(k) = app.selected_key() else {
@@ -397,7 +379,12 @@ fn draw_overview(f: &mut Frame, area: Rect, app: &App) {
     };
     let inner = block.inner(area);
     f.render_widget(block, area);
-    if let Some(reason) = no_wallet_reason(app, k) {
+    if let Some(reason) = app.wallet_unavailable_reason(
+        "No key selected.",
+        "Air-gapped daemon: balances, notes and history are not served. \
+         Signing works through `gyges pczt`.",
+        "signer-only profile: there is no wallet database to read.",
+    ) {
         let mut lines = key_lines(k, app);
         lines.push(Line::default());
         lines.push(Line::styled(reason, warn()));
@@ -618,16 +605,16 @@ pub fn group(n: u32) -> String {
 /// The hotkeys, as (key, what) pairs. The footer shows them and the help
 /// overlay lists them with more words.
 pub fn hotkeys(app: &App) -> Vec<(&'static str, &'static str)> {
-    if app.send.is_some() {
-        return vec![("Enter", "next"), ("Esc", "back / cancel")];
-    }
-    if app.agent.focused {
-        return vec![("Enter", "ask"), ("Esc", "leave the agent bar")];
-    }
-    match &app.modal {
-        Some(Modal::Qr) => return vec![("p", "form"), ("c", "copy"), ("Esc", "close")],
-        Some(Modal::NewAddress { .. }) => return vec![("Enter", "derive"), ("Esc", "cancel")],
-        None => {}
+    match &app.overlay {
+        Overlay::Send(_) => return vec![("Enter", "next"), ("Esc", "back / cancel")],
+        Overlay::Agent => return vec![("Enter", "ask"), ("Esc", "leave the agent bar")],
+        Overlay::Receive(Modal::Qr) => {
+            return vec![("p", "form"), ("c", "copy"), ("Esc", "close")];
+        }
+        Overlay::Receive(Modal::NewAddress { .. }) => {
+            return vec![("Enter", "derive"), ("Esc", "cancel")];
+        }
+        Overlay::None | Overlay::Help => {}
     }
     let mut keys = vec![("1-9", "tabs"), ("⇥", "next wallet")];
     match app.tab {
@@ -865,7 +852,7 @@ pub(crate) mod tests {
     #[test]
     fn help_lists_the_hotkeys() {
         let mut app = up_app();
-        app.help = true;
+        app.overlay = Overlay::Help;
         let s = render(&app, 120, 30);
         assert!(s.contains("next / previous wallet"), "{s}");
     }

@@ -98,16 +98,10 @@ struct LwdState {
     /// `GetTreeState` at these heights waits until
     /// [`FakeLightwalletd::release_tree_states`].
     held_tree_states: BTreeSet<u32>,
-    /// `GetTreeState` requests waiting at the gate.
-    held: u32,
-    /// Bumped by [`FakeLightwalletd::release_tree_states`].
-    gate: tokio::sync::watch::Sender<u64>,
+    gate: super::HoldGate,
     /// `GetLightdInfo` waits until [`FakeLightwalletd::release_lightd_info`].
     hold_lightd_info: bool,
-    /// `GetLightdInfo` requests waiting at their gate.
-    held_lightd_info: u32,
-    /// Bumped by [`FakeLightwalletd::release_lightd_info`].
-    info_gate: tokio::sync::watch::Sender<u64>,
+    info_gate: super::HoldGate,
 }
 
 /// The running fake. Dropping it stops the server.
@@ -190,15 +184,7 @@ impl FakeLightwalletd {
     /// every height, the raw transactions (for `GetTransaction`) and the
     /// unspent transparent outputs (for `GetAddressUtxos`).
     pub fn resync(&self, node: &FakeNode) {
-        let chain = node.compact_chain();
-        let mut transactions = BTreeMap::new();
-        for h in 0..=node.tip().0 {
-            if let Some(b) = node.block(h) {
-                for (txid, raw) in b.txids.iter().zip(b.tx_raw.iter()) {
-                    transactions.insert(*txid, (raw.clone(), h));
-                }
-            }
-        }
+        let (chain, tree_states, transactions) = node.snapshot();
         let mut spent = BTreeSet::new();
         for b in &chain {
             for tx in &b.vtx {
@@ -231,7 +217,6 @@ impl FakeLightwalletd {
             }
             b
         });
-        let tree_states = (0..=node.tip().0).map(|h| node.tree_state(h));
         let mut st = self.lock();
         st.blocks = by_height(blocks, |b| b.height);
         st.tree_states = by_height(tree_states, |t| t.height);
@@ -362,12 +347,12 @@ impl FakeLightwalletd {
     pub fn release_tree_states(&self) {
         let mut st = self.lock();
         st.held_tree_states.clear();
-        st.gate.send_modify(|g| *g += 1);
+        st.gate.release();
     }
 
     /// How many `GetTreeState` requests are waiting at the gate.
     pub fn held_tree_states(&self) -> u32 {
-        self.lock().held
+        self.lock().gate.held()
     }
 
     /// Make `GetLightdInfo` wait until [`Self::release_lightd_info`]: a
@@ -380,12 +365,12 @@ impl FakeLightwalletd {
     pub fn release_lightd_info(&self) {
         let mut st = self.lock();
         st.hold_lightd_info = false;
-        st.info_gate.send_modify(|g| *g += 1);
+        st.info_gate.release();
     }
 
     /// How many `GetLightdInfo` requests are waiting at the gate.
     pub fn held_lightd_info(&self) -> u32 {
-        self.lock().held_lightd_info
+        self.lock().info_gate.held()
     }
 }
 
@@ -421,21 +406,12 @@ impl CompactTxStreamer for Service {
     type GetSubtreeRootsStream = BoxStream<SubtreeRoot>;
 
     async fn get_lightd_info(&self, _: Request<Empty>) -> Result<Response<LightdInfo>, Status> {
-        // The gate of `hold_lightd_info`, as for `GetTreeState` below. The
-        // call is recorded on arrival, so a test sees an attempt in progress.
         let waiter = {
-            let mut st = self.lock("GetLightdInfo");
-            st.hold_lightd_info.then(|| {
-                st.held_lightd_info += 1;
-                st.info_gate.subscribe()
-            })
+            let st = self.lock("GetLightdInfo");
+            st.hold_lightd_info.then(|| st.info_gate.enter())
         };
-        if let Some(mut rx) = waiter {
-            let _ = rx.changed().await;
-            self.0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .held_lightd_info -= 1;
+        if let Some(ticket) = waiter {
+            ticket.wait().await;
         }
         let st = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let tip = st.blocks.keys().next_back().copied().unwrap_or(0);
@@ -509,18 +485,12 @@ impl CompactTxStreamer for Service {
 
     async fn get_tree_state(&self, req: Request<BlockId>) -> Result<Response<TreeState>, Status> {
         let h = height_arg(Some(req.into_inner()))?;
-        // The gate of `hold_tree_state`. Subscribing under the lock that
-        // `release_tree_states` takes means no wake-up is missed.
         let waiter = {
-            let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            st.held_tree_states.contains(&h).then(|| {
-                st.held += 1;
-                st.gate.subscribe()
-            })
+            let st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            st.held_tree_states.contains(&h).then(|| st.gate.enter())
         };
-        if let Some(mut rx) = waiter {
-            let _ = rx.changed().await;
-            self.0.lock().unwrap_or_else(|e| e.into_inner()).held -= 1;
+        if let Some(ticket) = waiter {
+            ticket.wait().await;
         }
         let st = self.lock("GetTreeState");
         if let Some(message) = &st.fail_tree_states {

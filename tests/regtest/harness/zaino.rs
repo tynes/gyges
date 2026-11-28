@@ -34,8 +34,8 @@ use zcash_protocol::local_consensus::LocalNetwork;
 
 use crate::node::versions;
 use crate::process::{
-    KeptDir, download_verified, env_bin, free_port, kill, move_into_place, regtest_bin_dir,
-    spawn_logged, untar, wait_ready,
+    KeptDir, ensure_pinned_binary, env_bin, free_port, kill, regtest_bin_dir, spawn_logged,
+    wait_ready,
 };
 use crate::{Node, NodeOpts, zakurad_binary};
 
@@ -89,44 +89,35 @@ fn pinned_dir() -> PathBuf {
 fn build_pinned() -> anyhow::Result<PathBuf> {
     let v = versions().zainod;
     let dir = pinned_dir();
-    let bin = dir.join("bin/zainod");
-    let work = tempfile::Builder::new().prefix("zainod-build").tempdir()?;
-    let root = regtest_bin_dir().join(format!("zainod-{}.{}.root", v.version, std::process::id()));
-    fs::create_dir_all(regtest_bin_dir())?;
-    let result = (|| {
-        let krate = work.path().join(format!("zainod-{}.crate", v.version));
-        let url = format!(
-            "https://static.crates.io/crates/zainod/zainod-{}.crate",
-            v.version
-        );
-        download_verified(&url, &krate, &v.sha256)?;
-        untar(&krate, work.path())?;
-        let src = work.path().join(format!("zainod-{}", v.version));
-        eprintln!(
-            "building zainod {} (cargo install --locked, a few minutes)",
-            v.version
-        );
-        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-        let status = Command::new(cargo)
-            .args(["install", "--locked", "--path"])
-            .arg(&src)
-            .arg("--root")
-            .arg(&root)
-            .env("CARGO_TARGET_DIR", work.path().join("target"))
-            .status()
-            .context("run cargo install")?;
-        if !status.success() {
-            bail!("cargo install zainod failed: {status}");
-        }
-        if dir.exists() {
-            let _ = fs::remove_dir_all(&dir);
-        }
-        move_into_place(&root, &dir, &bin)
-    })();
-    let _ = fs::remove_dir_all(&root);
-    drop(work);
-    result?;
-    Ok(bin)
+    let archive = format!("zainod-{}.crate", v.version);
+    let url = format!("https://static.crates.io/crates/zainod/{archive}");
+    ensure_pinned_binary(
+        &dir,
+        "bin/zainod",
+        &archive,
+        &url,
+        &v.sha256,
+        |work, staging| {
+            let src = work.join(format!("zainod-{}", v.version));
+            eprintln!(
+                "building zainod {} (cargo install --locked, a few minutes)",
+                v.version
+            );
+            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+            let status = Command::new(cargo)
+                .args(["install", "--locked", "--path"])
+                .arg(&src)
+                .arg("--root")
+                .arg(staging)
+                .env("CARGO_TARGET_DIR", work.join("target"))
+                .status()
+                .context("run cargo install")?;
+            if !status.success() {
+                bail!("cargo install zainod failed: {status}");
+            }
+            Ok(())
+        },
+    )
 }
 
 /// A running `zainod` in front of one node. Killed on drop; the directory

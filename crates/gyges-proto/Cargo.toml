@@ -24,6 +24,7 @@ thiserror = { workspace = true }
 serde_json = { workspace = true }
 
 [build-dependencies]
+prost = { workspace = true }
 tonic-prost-build = { workspace = true }
 pbjson-build = { workspace = true }
 

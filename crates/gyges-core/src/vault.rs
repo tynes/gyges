@@ -46,12 +46,32 @@ pub enum VaultError {
     Locked,
     #[error("this profile has no seed on disk")]
     NoSeed,
+    #[error("key derivation failed: {0}")]
+    KeyDerivation(String),
     #[error("{context}: {source}")]
     Io {
         context: &'static str,
         #[source]
         source: io::Error,
     },
+}
+
+/// Convert a ZIP 32 account index into a validated [`zip32::AccountId`].
+pub fn account_id(index: u32) -> Result<zip32::AccountId, VaultError> {
+    zip32::AccountId::try_from(index)
+        .map_err(|_| VaultError::KeyDerivation("account index out of range".into()))
+}
+
+/// Derive the account's spending key from decrypted entropy.
+pub fn spending_key(
+    params: &crate::network::ConsensusParams,
+    entropy: &Entropy,
+    account_index: u32,
+) -> Result<zcash_keys::keys::UnifiedSpendingKey, VaultError> {
+    let account = account_id(account_index)?;
+    let seed = seed_from_entropy(entropy);
+    zcash_keys::keys::UnifiedSpendingKey::from_seed(params, seed.expose_secret(), account)
+        .map_err(|e| VaultError::KeyDerivation(format!("{e:?}")))
 }
 
 /// Fresh entropy from the operating system (`getrandom`).
@@ -165,32 +185,10 @@ pub fn open(
 /// Write a new seed file: `O_EXCL` and `0600` on a temporary name in the
 /// same directory, `fsync`, then rename into place. Fails if `path` exists.
 pub fn write_new(path: &Path, armored: &[u8]) -> Result<(), VaultError> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let io = |source| VaultError::Io {
+    crate::perms::write_private_new_atomic(path, armored).map_err(|source| VaultError::Io {
         context: "writing seed.age",
         source,
-    };
-    if path.exists() {
-        return Err(io(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("{} already exists", path.display()),
-        )));
-    }
-    let tmp = path.with_extension("age.tmp");
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(io)?;
-    f.write_all(armored).map_err(io)?;
-    f.sync_all().map_err(io)?;
-    drop(f);
-    std::fs::rename(&tmp, path).map_err(io)?;
-    if let Ok(dir) = std::fs::File::open(path.parent().unwrap_or(Path::new("."))) {
-        let _ = dir.sync_all();
-    }
-    Ok(())
+    })
 }
 
 #[cfg(test)]

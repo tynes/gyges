@@ -5,13 +5,12 @@
 
 use std::sync::Arc;
 
-use gyges_chain::{ArtiTorLwdBackend, BlockDb, ChainBackend};
-use gyges_core::network::ConsensusParams;
+use gyges_chain::{BlockDb, FallbackBackend, LocalNodeBackend};
 use gyges_core::registry::KeyEntry;
 use gyges_core::{Config, KeyRegistry, Network, Provers, VaultManager};
 use gyges_proto::v1::gyges_server::Gyges;
 use gyges_proto::v1::{
-    self, AbortSigningSessionRequest, AbortTexTransferRequest, ApiVersion, BroadcastPcztRequest,
+    AbortSigningSessionRequest, AbortTexTransferRequest, ApiVersion, BroadcastPcztRequest,
     BroadcastPcztResponse, CombinePcztRequest, CombinePcztResponse, CompleteKeystoneSignRequest,
     CompleteKeystoneSignResponse, CreatePcztRequest, CreatePcztResponse, ExportSeedRequest,
     ExportSeedResponse, ExportUfvkRequest, ExportUfvkResponse, FallbackStatus, GetBalanceRequest,
@@ -34,6 +33,7 @@ use gyges_proto::v1::{ErrorReason, GygesError};
 use tokio::sync::Notify;
 use tonic::{Request, Response, Status};
 
+use crate::convert::proto_network;
 use crate::keys;
 use crate::logs::{LogHub, LogStream};
 use crate::roles::{self, SignStream};
@@ -52,11 +52,11 @@ pub struct DaemonState {
     /// Shared with every connection (`Conn`), which drops its unlocks on close.
     pub vault: Arc<VaultManager>,
     /// `None` only when air-gapped.
-    pub chain: Option<Arc<dyn ChainBackend>>,
+    pub chain: Option<Arc<dyn LocalNodeBackend>>,
     /// The archival endpoint for Case B (`fallback_lightwalletd`), `None`
     /// when disabled or air-gapped. Built at start, connected (and Tor
     /// bootstrapped) by the first backfill that needs it (docs/architecture.md Sync §5).
-    pub fallback: Option<Arc<ArtiTorLwdBackend<ConsensusParams>>>,
+    pub fallback: Option<Arc<dyn FallbackBackend>>,
     /// Whether the fallback endpoint has passed (or failed) the handoff
     /// validation (docs/architecture.md Sync §5.2); loaded from `fallback_trust.json` at start.
     pub(crate) fallback_trust: crate::backfill::TrustHub,
@@ -96,8 +96,8 @@ impl DaemonState {
         network: Network,
         registry: KeyRegistry,
         vault: VaultManager,
-        chain: Option<Arc<dyn ChainBackend>>,
-        fallback: Option<Arc<ArtiTorLwdBackend<ConsensusParams>>>,
+        chain: Option<Arc<dyn LocalNodeBackend>>,
+        fallback: Option<Arc<dyn FallbackBackend>>,
         block_cache: Option<Arc<BlockDb>>,
         logs: Arc<LogHub>,
     ) -> Self {
@@ -207,6 +207,35 @@ impl DaemonState {
         }
     }
 
+    /// Return the local node backend, refusing when air-gapped or (when
+    /// `require_connected`) offline.
+    pub(crate) fn chain_for(
+        &self,
+        key_id: &str,
+        require_connected: bool,
+    ) -> Result<Arc<dyn LocalNodeBackend>, Status> {
+        let with_key = |err: GygesError| {
+            if key_id.is_empty() {
+                err.into_status()
+            } else {
+                err.with_key(key_id).into_status()
+            }
+        };
+        let chain = self.chain.clone().ok_or_else(|| {
+            with_key(GygesError::new(
+                ErrorReason::Airgapped,
+                "air-gapped: no node interface",
+            ))
+        })?;
+        if require_connected && !chain.status().connected {
+            return Err(with_key(GygesError::new(
+                ErrorReason::NodeUnreachable,
+                "the node is not connected",
+            )));
+        }
+        Ok(chain)
+    }
+
     /// `GetInfo.node` from the backend's last poll (docs/interface.md API `NodeStatus`).
     /// Air-gapped: not connected, with the reason.
     pub(crate) fn node_status(&self) -> NodeStatus {
@@ -268,15 +297,6 @@ pub(crate) fn invalid(detail: impl Into<String>) -> Status {
     GygesError::new(ErrorReason::InvalidArgument, detail).into()
 }
 
-/// `gyges_core::Network` → wire enum.
-pub(crate) fn proto_network(network: Network) -> v1::Network {
-    match network {
-        Network::Mainnet => v1::Network::Mainnet,
-        Network::Testnet => v1::Network::Testnet,
-        Network::Regtest => v1::Network::Regtest,
-    }
-}
-
 pub(crate) use gyges_core::profile::unix_now;
 
 /// The tonic service; cheap to clone.
@@ -317,7 +337,7 @@ impl Gyges for GygesService {
         &self,
         request: Request<GetBalanceRequest>,
     ) -> Result<Response<GetBalanceResponse>, Status> {
-        tx::get_balance(self.state.clone(), request.into_inner())
+        wallet::get_balance(self.state.clone(), request.into_inner())
             .await
             .map(Response::new)
     }
@@ -443,7 +463,8 @@ impl Gyges for GygesService {
         &self,
         request: Request<RunSyncRequest>,
     ) -> Result<Response<ProgressStream>, Status> {
-        sync::run_sync(self.state.clone(), request.into_inner()).map(Response::new)
+        sync::run_sync(self.state.clone(), request.into_inner())
+            .map(|s| Response::new(self.state.until_stopped(s)))
     }
 
     async fn watch_events(
@@ -622,6 +643,7 @@ impl Gyges for GygesService {
 mod tests {
     use super::*;
     use gyges_core::{Home, perms};
+    use gyges_proto::v1;
 
     #[test]
     fn userinfo_is_removed_from_reported_urls() {

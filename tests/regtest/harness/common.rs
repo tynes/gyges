@@ -7,11 +7,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use transparent::address::TransparentAddress;
+use zcash_client_backend::data_api::WalletRead as _;
 use zcash_protocol::consensus::NetworkType;
 
-use crate::{
-    Fixture, Node, NodeOpts, PASSPHRASE, Run, poll_until, pool_spendable, transparent_receivers,
-};
+use crate::{Fixture, Node, NodeOpts, Run, poll_until};
+
+/// The default test passphrase used by harness helpers.
+pub const PASSPHRASE: &str = "correct-horse-battery-staple-7731";
 
 /// Fast scrypt and a one-second node poll, then the `$extra` lines. With no
 /// extra lines the text ends inside `[zakura_rpc]`.
@@ -149,9 +151,97 @@ pub fn balance(fx: &Fixture, key: &str) -> serde_json::Value {
     fx.gyges(&["-k", key, "balance", "--json"]).ok().json()
 }
 
+/// Spendable zatoshis of one pool in a `balance --json`, `None` when the
+/// pool or its (zero, so omitted) spendable value is absent.
+pub fn pool_spendable(balance: &serde_json::Value, pool: &str) -> Option<u64> {
+    balance["pools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["pool"] == pool)
+        .and_then(|p| p["spendable"].as_str())
+        .map(|s| s.parse().unwrap())
+}
+
 /// Spendable zatoshis of one pool in a `balance --json`, 0 when omitted.
 pub fn spendable(b: &serde_json::Value, pool: &str) -> u64 {
     pool_spendable(b, pool).unwrap_or(0)
+}
+
+/// The transparent receivers the key's wallet watches (the gap-limit set),
+/// read from its wallet (the daemon holds no lock on the file; the read is
+/// one SQLite query).
+pub fn transparent_receivers(fx: &Fixture, key_id: &str) -> Vec<TransparentAddress> {
+    let path = fx.key_dir(key_id).join("wallet.sqlite");
+    let db = zcash_client_sqlite::WalletDb::for_path(
+        &path,
+        gyges_core::Network::Regtest.consensus_params(),
+        zcash_client_sqlite::util::SystemClock,
+        rand::rand_core::UnwrapErr(rand::rngs::SysRng),
+    )
+    .unwrap()
+    .with_transparent_ledger_mode(
+        zcash_client_backend::data_api::transparent_ledger::TransparentLedgerMode::Public,
+    );
+    let account = db.get_account_ids().unwrap()[0];
+    db.get_transparent_receivers(account, false, false)
+        .unwrap()
+        .keys()
+        .copied()
+        .collect()
+}
+
+/// `gyges -k <key> sync wait --timeout 60s`, which must succeed.
+#[track_caller]
+pub fn wait_spendable(fx: &Fixture, key: &str) {
+    sync_wait_within(fx, key, "60s", &[]);
+}
+
+/// The ZIP 320 row for `step1` in `tx sessions --include-finished --json`
+/// for `key`, `Null` when there is none.
+pub fn tex_row(fx: &Fixture, key: &str, step1: &str) -> serde_json::Value {
+    let v = fx
+        .gyges(&["-k", key, "tx", "sessions", "--include-finished", "--json"])
+        .ok()
+        .json();
+    v["tex_transfers"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["step1_txid"] == step1))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Poll [`tex_row`] every 200ms for up to 90s until the row for `step1` is
+/// in `state` (a `TEX_STATE_*` name).
+pub fn wait_tex_state(fx: &Fixture, key: &str, step1: &str, state: &str) -> serde_json::Value {
+    let mut last = serde_json::Value::Null;
+    poll_until(
+        Duration::from_secs(90),
+        Duration::from_millis(200),
+        &format!("row never reached {state}"),
+        || {
+            let row = tex_row(fx, key, step1);
+            if row["state"] == state {
+                return Ok(row);
+            }
+            if !row.is_null() {
+                last = row;
+            }
+            Err(format!("last {last}"))
+        },
+    )
+}
+
+/// A real node configured by `customize` with two coinbases to the wallet
+/// ([`test_key_miner`]), then a hundred to nobody so that both are mature
+/// (`COINBASE_MATURITY = 100`) before anything spends them. `None` where no
+/// node binary is available.
+pub fn node_with_mature_coinbases(customize: impl Fn(NodeOpts) -> NodeOpts) -> Option<Node> {
+    let mut node = Node::start_or_skip(customize(test_key_miner()))?;
+    node.mine(2);
+    node.restart(customize(NodeOpts::default())).unwrap();
+    node.mine(100);
+    Some(node)
 }
 
 #[track_caller]
@@ -298,7 +388,7 @@ pub fn funded_wallet_with(node: &Node, config: &str) -> (Fixture, PathBuf, u64) 
     (fx, pw, funded)
 }
 
-/// `tx shield --yes` for key `main`, then `mine` to get the txid it is
+/// `tx shield --yes` for `key`, then `mine` to get the txid it is
 /// handed mined, then wait until the shielded funds are spendable with
 /// nothing transparent left. `mine` must leave one block above the
 /// shield's: the wallet's anchor sits `min_confirmations` behind the tip,
@@ -307,29 +397,30 @@ pub fn funded_wallet_with(node: &Node, config: &str) -> (Fixture, PathBuf, u64) 
 /// The txid and that balance.
 pub fn shield(
     fx: &Fixture,
+    key: &str,
     pw: &Path,
     log: &Path,
     mine: impl FnOnce(&str),
 ) -> (String, serde_json::Value) {
     let run = fx
-        .gyges(&["-k", "main", "tx", "shield", "--yes"])
+        .gyges(&["-k", key, "tx", "shield", "--yes"])
         .env("GYGES_PASSPHRASE_FILE", pw)
         .ok_with_log(log);
     let txid = run.stdout.trim().to_string();
     assert_eq!(txid.len(), 64, "{run:?}");
     mine(&txid);
-    wait_for_txid(fx, "main", &txid, 1);
-    let b = wait_balance(fx, "main", |b| spendable(b, "POOL_IRONWOOD") > 0);
+    wait_for_txid(fx, key, &txid, 1);
+    let b = wait_balance(fx, key, |b| spendable(b, "POOL_IRONWOOD") > 0);
     assert_eq!(spendable(&b, "POOL_TRANSPARENT"), 0, "{b}");
     (txid, b)
 }
 
-/// `tx send --to <to> --amount <amount> --yes` from key `main`, which must
+/// `tx send --to <to> --amount <amount> --yes` from `key`, which must
 /// succeed; a failure shows the node's log at `log`.
 #[track_caller]
-pub fn send(fx: &Fixture, pw: &Path, log: &Path, to: &str, amount: &str) -> Run {
+pub fn send(fx: &Fixture, key: &str, pw: &Path, log: &Path, to: &str, amount: &str) -> Run {
     fx.gyges(&[
-        "-k", "main", "tx", "send", "--to", to, "--amount", amount, "--yes",
+        "-k", key, "tx", "send", "--to", to, "--amount", amount, "--yes",
     ])
     .env("GYGES_PASSPHRASE_FILE", pw)
     .ok_with_log(log)

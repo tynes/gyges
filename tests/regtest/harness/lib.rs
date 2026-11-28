@@ -18,19 +18,18 @@ mod process;
 mod zaino;
 
 pub use common::{
-    FAST_CONFIG, NODE_CONFIG, SPEND_CONFIG, TEX_CONFIG, balance, burn_t_address, burn_tex_address,
-    funded_wallet, funded_wallet_with, keystone_device, keystone_export, mnemonic, parse_tex_txids,
-    regtest, send, shield, spendable, start_daemon, sweep_logs, sync_wait, sync_wait_within,
-    test_key_miner, test_key_transparent, test_key_transparent_address, wait_balance,
-    wait_for_txid, wait_stalled,
+    FAST_CONFIG, NODE_CONFIG, PASSPHRASE, SPEND_CONFIG, TEX_CONFIG, balance, burn_t_address,
+    burn_tex_address, funded_wallet, funded_wallet_with, keystone_device, keystone_export,
+    mnemonic, node_with_mature_coinbases, parse_tex_txids, pool_spendable, regtest, send, shield,
+    spendable, start_daemon, sweep_logs, sync_wait, sync_wait_within, test_key_miner,
+    test_key_transparent, test_key_transparent_address, tex_row, transparent_receivers,
+    wait_balance, wait_for_txid, wait_spendable, wait_stalled, wait_tex_state,
 };
-pub use fake::{
-    FakeNodeHandle, PASSPHRASE, fund_transparent, pool_spendable, synced_key, tex_row,
-    transparent_receivers, wait_spendable, wait_tex_state,
-};
+pub use fake::{FakeNodeHandle, fund_transparent, synced_key};
 pub use node::{
     BURN_MINER_ADDRESS, FINALITY_DEPTH, MIN_TX_RETENTION, Node, NodeOpts, zakurad_binary,
 };
+pub use process::free_port;
 pub use zaino::{Fallback, Zaino, fallback_section, zainod_binary};
 
 use std::ffi::OsStr;
@@ -324,7 +323,9 @@ impl Fixture {
         self.cli(None, args)
     }
 
-    fn cli(&self, network: Option<&str>, args: &[&str]) -> Cmd {
+    /// A `Command` for `gyges` with this fixture's `GYGES_HOME` and sanitized
+    /// `GYGES_*` environment variables, ready for custom stdio (e.g. a PTY).
+    pub fn cli_command(&self, network: Option<&str>, args: &[&str]) -> Command {
         let mut cmd = Command::new(binary("gyges"));
         if let Some(network) = network {
             cmd.arg("--network").arg(network);
@@ -335,8 +336,13 @@ impl Fixture {
             .env_remove("GYGES_SOCKET")
             .env_remove("GYGES_NETWORK")
             .env_remove("GYGES_KEY")
-            .env_remove("GYGES_PASSPHRASE_FILE")
-            .stdin(Stdio::null())
+            .env_remove("GYGES_PASSPHRASE_FILE");
+        cmd
+    }
+
+    fn cli(&self, network: Option<&str>, args: &[&str]) -> Cmd {
+        let mut cmd = self.cli_command(network, args);
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         Cmd { cmd, stdin: None }

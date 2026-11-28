@@ -3,32 +3,14 @@
 
 use std::fmt::Write as _;
 
-use clap::{Args, ValueEnum};
+use clap::Args;
 use gyges_proto::v1::{ListNotesRequest, ListNotesResponse, Note, Pool, SpentFilter};
 
 use crate::amount::format_zec;
-use crate::balance::pool_name;
 use crate::client::Ctx;
+pub use crate::display::PoolArg;
+use crate::display::pool_name;
 use crate::exit::CliError;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub enum PoolArg {
-    Orchard,
-    Ironwood,
-    Sapling,
-    Transparent,
-}
-
-impl PoolArg {
-    fn to_proto(self) -> Pool {
-        match self {
-            PoolArg::Orchard => Pool::Orchard,
-            PoolArg::Ironwood => Pool::Ironwood,
-            PoolArg::Sapling => Pool::Sapling,
-            PoolArg::Transparent => Pool::Transparent,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Args)]
 pub struct NotesArgs {

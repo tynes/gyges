@@ -4,9 +4,6 @@
 //! wire, and the two views `pczt inspect` renders: the proposal as the file
 //! itself implies it (inputs, outputs, fee, expiry), and which roles have
 //! run over it.
-//!
-//! Nothing here needs a wallet or the node: the air-gapped side runs it on
-//! a `signer-only` profile with only the file in hand.
 
 use pczt::Pczt;
 use pczt::roles::updater::Updater;
@@ -16,7 +13,16 @@ use zcash_protocol::consensus::Parameters as _;
 
 use crate::Pool;
 use crate::network::{ConsensusParams, Network};
-use crate::tx::{InputSummary, OutputSummary, ProposalSummary, StepSummary, TxError};
+use crate::tx::{InputSummary, OutputSummary, ProposalSummary, StepSummary};
+
+/// Why a PCZT I/O or inspection operation failed.
+#[derive(Debug, thiserror::Error)]
+pub enum PcztError {
+    #[error("{0}")]
+    InvalidArgument(String),
+    #[error("{0}")]
+    Internal(String),
+}
 
 /// The global `proprietary` keys `pczt create` writes.
 pub const TAG_KEY_ID: &str = "gyges.key_id";
@@ -49,29 +55,28 @@ pub fn tag(pczt: Pczt, tags: &Tags) -> Pczt {
         .finish()
 }
 
-/// The tags of a PCZT; `INVALID_ARGUMENT` when any is missing or malformed
-/// (the file did not come from `gyges pczt create`).
-pub fn tags_of(pczt: &Pczt) -> Result<Tags, TxError> {
+/// The tags of a PCZT; `INVALID_ARGUMENT` when any is missing or malformed.
+pub fn tags_of(pczt: &Pczt) -> Result<Tags, PcztError> {
     let map = pczt.global().proprietary();
-    let text = |key: &str| -> Result<String, TxError> {
+    let text = |key: &str| -> Result<String, PcztError> {
         let bytes = map.get(key).ok_or_else(|| {
-            TxError::InvalidArgument(format!(
+            PcztError::InvalidArgument(format!(
                 "the PCZT carries no `{key}` in its proprietary map; it was not written by `gyges pczt create`"
             ))
         })?;
         String::from_utf8(bytes.clone())
-            .map_err(|_| TxError::InvalidArgument(format!("the PCZT's `{key}` is not UTF-8")))
+            .map_err(|_| PcztError::InvalidArgument(format!("the PCZT's `{key}` is not UTF-8")))
     };
     let key_id = text(TAG_KEY_ID)?;
     let network_name = text(TAG_NETWORK)?;
     let network: Network = network_name.parse().map_err(|_| {
-        TxError::InvalidArgument(format!(
+        PcztError::InvalidArgument(format!(
             "the PCZT names an unknown network `{network_name}`"
         ))
     })?;
     let session_id = text(TAG_SESSION_ID)?;
     if session_id.len() != 32 || !session_id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(TxError::InvalidArgument(
+        return Err(PcztError::InvalidArgument(
             "the PCZT's `gyges.session_id` is not 32 hex characters".into(),
         ));
     }
@@ -83,18 +88,17 @@ pub fn tags_of(pczt: &Pczt) -> Result<Tags, TxError> {
 }
 
 /// Bytes → PCZT (`INVALID_ARGUMENT` on anything that is not one).
-pub fn parse(bytes: &[u8]) -> Result<Pczt, TxError> {
+pub fn parse(bytes: &[u8]) -> Result<Pczt, PcztError> {
     if bytes.is_empty() {
-        return Err(TxError::InvalidArgument("the PCZT is empty".into()));
+        return Err(PcztError::InvalidArgument("the PCZT is empty".into()));
     }
-    Pczt::parse(bytes).map_err(|e| TxError::InvalidArgument(format!("not a PCZT: {e:?}")))
+    Pczt::parse(bytes).map_err(|e| PcztError::InvalidArgument(format!("not a PCZT: {e:?}")))
 }
 
-/// PCZT → bytes, in the `pczt` crate's own encoding (postcard behind a
-/// magic header; v1 when representable, v2 otherwise).
-pub fn serialize(pczt: Pczt) -> Result<Vec<u8>, TxError> {
+/// PCZT → bytes, in the `pczt` crate's own encoding.
+pub fn serialize(pczt: Pczt) -> Result<Vec<u8>, PcztError> {
     pczt.serialize()
-        .map_err(|e| TxError::Internal(format!("serialising the PCZT: {e:?}")))
+        .map_err(|e| PcztError::Internal(format!("serialising the PCZT: {e:?}")))
 }
 
 /// The ZIP 374 roles whose output can be seen in a PCZT, in pipeline order.
@@ -152,139 +156,164 @@ struct ShieldedOut {
     has_memo: bool,
 }
 
-/// The proposal the file implies, and the roles' progress. The anchor
-/// height and `min_confirmations` are not in a PCZT (only the anchor root
-/// is) and are reported as 0.
-pub fn inspect(params: &ConsensusParams, pczt: &Pczt) -> Result<Inspection, TxError> {
-    let global = pczt.global();
-    let has_orchard = !pczt.orchard().actions().is_empty();
-    let has_ironwood = !pczt.ironwood().actions().is_empty();
-    let has_sapling = !pczt.sapling().spends().is_empty() || !pczt.sapling().outputs().is_empty();
-    let has_transparent =
-        !pczt.transparent().inputs().is_empty() || !pczt.transparent().outputs().is_empty();
+/// Extracted bundle inspection facts from one pass over the parsed PCZT.
+struct BundleFacts {
+    has_transparent: bool,
+    has_sapling: bool,
+    has_orchard: bool,
+    has_ironwood: bool,
+    t_sigs: u32,
+    t_finalized: u32,
+    t_outputs: Vec<(Option<String>, bool)>,
+    orchard_in: (u32, u64),
+    ironwood_in: (u32, u64),
+    orchard_outs: Vec<ShieldedOut>,
+    ironwood_outs: Vec<ShieldedOut>,
+    orchard_sigs: u32,
+    ironwood_sigs: u32,
+    sapling_in: (u32, u64),
+    sapling_proofs: u32,
+    sapling_sigs: u32,
+}
 
-    // Memo flags come from the unparsed Orchard outputs: a v2 file may carry
-    // the memo plaintext instead of the ciphertext, which is the only way to
-    // tell without a key.
-    let memo_flags = |bundle: &pczt::orchard::Bundle| -> Vec<bool> {
-        bundle
-            .actions()
-            .iter()
-            .map(|a| match a.output().enc_ciphertext() {
-                pczt::orchard::EncCiphertext::MemoPlaintext(m) => !m.as_stripped_bytes().is_empty(),
-                pczt::orchard::EncCiphertext::Encrypted(_) => false,
-            })
-            .collect()
+fn memo_flags(bundle: &pczt::orchard::Bundle) -> Vec<bool> {
+    bundle
+        .actions()
+        .iter()
+        .map(|a| match a.output().enc_ciphertext() {
+            pczt::orchard::EncCiphertext::MemoPlaintext(m) => !m.as_stripped_bytes().is_empty(),
+            pczt::orchard::EncCiphertext::Encrypted(_) => false,
+        })
+        .collect()
+}
+
+fn scan_orchard_actions(
+    bundle: &orchard::pczt::Bundle,
+    memos: &[bool],
+    inputs: &mut (u32, u64),
+    outs: &mut Vec<ShieldedOut>,
+    sigs: &mut u32,
+) {
+    for (i, action) in bundle.actions().iter().enumerate() {
+        let spent = action.spend().value().map_or(0, |v| v.inner());
+        if spent > 0 {
+            inputs.0 += 1;
+            inputs.1 += spent;
+        }
+        if action.spend().spend_auth_sig().is_some() {
+            *sigs += 1;
+        }
+        outs.push(ShieldedOut {
+            value: action.output().value().map_or(0, |v| v.inner()),
+            user_address: action.output().user_address().clone(),
+            has_memo: memos.get(i).copied().unwrap_or(false),
+        });
+    }
+}
+
+fn extract_bundle_facts(pczt: &Pczt) -> Result<BundleFacts, PcztError> {
+    let mut facts = BundleFacts {
+        has_orchard: !pczt.orchard().actions().is_empty(),
+        has_ironwood: !pczt.ironwood().actions().is_empty(),
+        has_sapling: !pczt.sapling().spends().is_empty() || !pczt.sapling().outputs().is_empty(),
+        has_transparent: !pczt.transparent().inputs().is_empty()
+            || !pczt.transparent().outputs().is_empty(),
+        t_sigs: 0,
+        t_finalized: 0,
+        t_outputs: Vec::new(),
+        orchard_in: (0, 0),
+        ironwood_in: (0, 0),
+        orchard_outs: Vec::new(),
+        ironwood_outs: Vec::new(),
+        orchard_sigs: 0,
+        ironwood_sigs: 0,
+        sapling_in: (0, 0),
+        sapling_proofs: 0,
+        sapling_sigs: 0,
     };
+
     let orchard_memos = memo_flags(pczt.orchard());
     let ironwood_memos = memo_flags(pczt.ironwood());
 
-    // The parsed bundles through the Verifier role, which is the one place
-    // the upstream types (with every getter) are reachable from outside.
-    let mut t_sigs = 0u32;
-    let mut t_finalized = 0u32;
-    let mut t_outputs: Vec<(Option<String>, bool)> = Vec::new();
-    let mut orchard_in = (0u32, 0u64);
-    let mut ironwood_in = (0u32, 0u64);
-    let mut orchard_outs: Vec<ShieldedOut> = Vec::new();
-    let mut ironwood_outs: Vec<ShieldedOut> = Vec::new();
-    let mut orchard_sigs = 0u32;
-    let mut ironwood_sigs = 0u32;
-    let actions = |bundle: &orchard::pczt::Bundle,
-                   memos: &[bool],
-                   inputs: &mut (u32, u64),
-                   outs: &mut Vec<ShieldedOut>,
-                   sigs: &mut u32| {
-        for (i, action) in bundle.actions().iter().enumerate() {
-            let spent = action.spend().value().map_or(0, |v| v.inner());
-            if spent > 0 {
-                inputs.0 += 1;
-                inputs.1 += spent;
-            }
-            if action.spend().spend_auth_sig().is_some() {
-                *sigs += 1;
-            }
-            outs.push(ShieldedOut {
-                value: action.output().value().map_or(0, |v| v.inner()),
-                user_address: action.output().user_address().clone(),
-                has_memo: memos.get(i).copied().unwrap_or(false),
-            });
-        }
-    };
     let verifier = Verifier::new(pczt.clone());
-    let verifier = if has_transparent {
+    let verifier = if facts.has_transparent {
         verifier
             .with_transparent::<String, _>(|bundle| {
                 for input in bundle.inputs() {
                     if input.script_sig().is_some() {
-                        t_finalized += 1;
-                        t_sigs += 1;
+                        facts.t_finalized += 1;
+                        facts.t_sigs += 1;
                     } else if !input.partial_signatures().is_empty() {
-                        t_sigs += 1;
+                        facts.t_sigs += 1;
                     }
                 }
                 for output in bundle.outputs() {
-                    t_outputs.push((
+                    facts.t_outputs.push((
                         output.user_address().clone(),
                         !output.bip32_derivation().is_empty(),
                     ));
                 }
                 Ok(())
             })
-            .map_err(|e| TxError::InvalidArgument(format!("transparent bundle: {e:?}")))?
+            .map_err(|e| PcztError::InvalidArgument(format!("transparent bundle: {e:?}")))?
     } else {
         verifier
     };
-    let verifier = if has_orchard {
+    let verifier = if facts.has_orchard {
         verifier
             .with_orchard::<String, _>(|bundle| {
-                actions(
+                scan_orchard_actions(
                     bundle,
                     &orchard_memos,
-                    &mut orchard_in,
-                    &mut orchard_outs,
-                    &mut orchard_sigs,
+                    &mut facts.orchard_in,
+                    &mut facts.orchard_outs,
+                    &mut facts.orchard_sigs,
                 );
                 Ok(())
             })
-            .map_err(|e| TxError::InvalidArgument(format!("orchard bundle: {e:?}")))?
+            .map_err(|e| PcztError::InvalidArgument(format!("orchard bundle: {e:?}")))?
     } else {
         verifier
     };
-    let verifier = if has_ironwood {
+    let verifier = if facts.has_ironwood {
         verifier
             .with_ironwood::<String, _>(|bundle| {
-                actions(
+                scan_orchard_actions(
                     bundle,
                     &ironwood_memos,
-                    &mut ironwood_in,
-                    &mut ironwood_outs,
-                    &mut ironwood_sigs,
+                    &mut facts.ironwood_in,
+                    &mut facts.ironwood_outs,
+                    &mut facts.ironwood_sigs,
                 );
                 Ok(())
             })
-            .map_err(|e| TxError::InvalidArgument(format!("ironwood bundle: {e:?}")))?
+            .map_err(|e| PcztError::InvalidArgument(format!("ironwood bundle: {e:?}")))?
     } else {
         verifier
     };
-    let mut sapling_proofs = 0u32;
-    let mut sapling_sigs = 0u32;
-    if has_sapling {
+    if facts.has_sapling {
         verifier
             .with_sapling::<String, _>(|bundle| {
                 for s in bundle.spends() {
-                    sapling_proofs += u32::from(s.zkproof().is_some());
-                    sapling_sigs += u32::from(s.spend_auth_sig().is_some());
+                    let spent = s.value().as_ref().map_or(0, |v| v.inner());
+                    if spent > 0 {
+                        facts.sapling_in.0 += 1;
+                        facts.sapling_in.1 += spent;
+                    }
+                    facts.sapling_proofs += u32::from(s.zkproof().is_some());
+                    facts.sapling_sigs += u32::from(s.spend_auth_sig().is_some());
                 }
                 for o in bundle.outputs() {
-                    sapling_proofs += u32::from(o.zkproof().is_some());
+                    facts.sapling_proofs += u32::from(o.zkproof().is_some());
                 }
                 Ok(())
             })
-            .map_err(|e| TxError::InvalidArgument(format!("sapling bundle: {e:?}")))?;
+            .map_err(|e| PcztError::InvalidArgument(format!("sapling bundle: {e:?}")))?;
     }
+    Ok(facts)
+}
 
-    // Inputs and outputs as `tx send --dry-run` lists them.
+fn build_summary(params: &ConsensusParams, pczt: &Pczt, facts: &BundleFacts) -> ProposalSummary {
     let mut inputs = Vec::new();
     let t_in: u64 = pczt.transparent().inputs().iter().map(|i| *i.value()).sum();
     if !pczt.transparent().inputs().is_empty() {
@@ -296,32 +325,33 @@ pub fn inspect(params: &ConsensusParams, pczt: &Pczt) -> Result<Inspection, TxEr
     }
     let sapling_spends = pczt.sapling().spends().len() as u32;
     if sapling_spends > 0 {
-        // A Gyges PCZT file never carries a Sapling spend (`pczt create`
-        // leaves Sapling notes out; prove and sign refuse one), so their
-        // value is not read here and shows as 0.
         inputs.push(InputSummary {
             pool: Pool::Sapling,
-            count: sapling_spends,
-            value: 0,
+            count: facts.sapling_in.0.max(sapling_spends),
+            value: facts.sapling_in.1,
         });
     }
-    for (pool, (count, value)) in [(Pool::Orchard, orchard_in), (Pool::Ironwood, ironwood_in)] {
+    for (pool, (count, value)) in [
+        (Pool::Orchard, facts.orchard_in),
+        (Pool::Ironwood, facts.ironwood_in),
+    ] {
         if count > 0 {
             inputs.push(InputSummary { pool, count, value });
         }
     }
+
     let mut outputs = Vec::new();
     let mut t_out = 0u64;
     for (i, out) in pczt.transparent().outputs().iter().enumerate() {
         t_out += *out.value();
-        let (user_address, owned) = t_outputs.get(i).cloned().unwrap_or((None, false));
+        let (user_address, owned) = facts.t_outputs.get(i).cloned().unwrap_or((None, false));
         let address = user_address.unwrap_or_else(|| {
             gyges_chain::compact::address_of_script(out.script_pubkey()).map_or_else(
                 || "unrecognised script".to_string(),
                 |a| gyges_chain::compact::encode_transparent_address(params.network_type(), &a),
             )
         });
-        let is_change = owned && t_outputs[i].0.is_none();
+        let is_change = owned && facts.t_outputs[i].0.is_none();
         outputs.push(OutputSummary {
             address: if is_change { "change".into() } else { address },
             pool: Pool::Transparent,
@@ -351,18 +381,14 @@ pub fn inspect(params: &ConsensusParams, pczt: &Pczt) -> Result<Inspection, TxEr
     }
     let mut shielded_out = 0u64;
     for (pool, outs) in [
-        (Pool::Orchard, orchard_outs),
-        (Pool::Ironwood, ironwood_outs),
+        (Pool::Orchard, &facts.orchard_outs),
+        (Pool::Ironwood, &facts.ironwood_outs),
     ] {
         for o in outs {
             shielded_out += o.value;
-            // A recipient the wallet did not name (`user_address`) is
-            // change or a dummy: the proposal shows both as change, and the
-            // raw receiver would only invite comparing it by eye.
-            let address = o.user_address;
-            let is_change = address.is_none();
+            let is_change = o.user_address.is_none();
             outputs.push(OutputSummary {
-                address: address.unwrap_or_else(|| "change".into()),
+                address: o.user_address.clone().unwrap_or_else(|| "change".into()),
                 pool,
                 value: o.value,
                 is_change,
@@ -371,84 +397,93 @@ pub fn inspect(params: &ConsensusParams, pczt: &Pczt) -> Result<Inspection, TxEr
             });
         }
     }
-    let total_in = t_in + orchard_in.1 + ironwood_in.1;
+
+    let total_in = t_in + facts.sapling_in.1 + facts.orchard_in.1 + facts.ironwood_in.1;
     let total_out = t_out + sapling_out + shielded_out;
     let fee = total_in.saturating_sub(total_out);
-    let transparent_only = !(has_orchard || has_ironwood || has_sapling);
-    let step = StepSummary {
-        inputs,
-        outputs: outputs.clone(),
-        fee,
-        transparent_only,
-    };
+    let transparent_only = !(facts.has_orchard || facts.has_ironwood || facts.has_sapling);
     let total_debit = outputs
         .iter()
         .filter(|o| !o.is_change)
         .map(|o| o.value)
         .sum::<u64>()
         + fee;
-    let summary = ProposalSummary {
+    let step = StepSummary {
+        inputs,
+        outputs,
+        fee,
+        transparent_only,
+    };
+    ProposalSummary {
         steps: vec![step],
         total_debit,
         total_fee: fee,
         anchor_height: 0,
-        expiry_height: *global.expiry_height(),
+        expiry_height: *pczt.global().expiry_height(),
         min_confirmations: 0,
         upstream: Vec::new(),
-    };
+    }
+}
 
-    // Per pool.
+fn build_pool_states(pczt: &Pczt, facts: &BundleFacts) -> Vec<PoolState> {
     let mut pools = Vec::new();
-    if has_transparent {
+    if facts.has_transparent {
         let n = pczt.transparent().inputs().len() as u32;
         pools.push(PoolState {
             pool: Pool::Transparent,
             spends: n,
             outputs: pczt.transparent().outputs().len() as u32,
             proofs_present: true,
-            signatures_present: t_sigs,
+            signatures_present: facts.t_sigs,
             signatures_required: n,
         });
     }
-    if has_sapling {
+    if facts.has_sapling {
+        let sapling_spends = pczt.sapling().spends().len() as u32;
+        let sapling_outputs = pczt.sapling().outputs().len() as u32;
         pools.push(PoolState {
             pool: Pool::Sapling,
             spends: sapling_spends,
-            outputs: pczt.sapling().outputs().len() as u32,
-            proofs_present: sapling_proofs
-                == sapling_spends + pczt.sapling().outputs().len() as u32,
-            signatures_present: sapling_sigs,
+            outputs: sapling_outputs,
+            proofs_present: facts.sapling_proofs == sapling_spends + sapling_outputs,
+            signatures_present: facts.sapling_sigs,
             signatures_required: sapling_spends,
         });
     }
-    if has_orchard {
+    if facts.has_orchard {
+        let actions = pczt.orchard().actions().len() as u32;
         pools.push(PoolState {
             pool: Pool::Orchard,
-            spends: orchard_in.0,
-            outputs: pczt.orchard().actions().len() as u32,
+            spends: facts.orchard_in.0,
+            outputs: actions,
             proofs_present: pczt.orchard().zkproof().is_some(),
-            signatures_present: orchard_sigs,
-            signatures_required: pczt.orchard().actions().len() as u32,
+            signatures_present: facts.orchard_sigs,
+            signatures_required: actions,
         });
     }
-    if has_ironwood {
+    if facts.has_ironwood {
+        let actions = pczt.ironwood().actions().len() as u32;
         pools.push(PoolState {
             pool: Pool::Ironwood,
-            spends: ironwood_in.0,
-            outputs: pczt.ironwood().actions().len() as u32,
+            spends: facts.ironwood_in.0,
+            outputs: actions,
             proofs_present: pczt.ironwood().zkproof().is_some(),
-            signatures_present: ironwood_sigs,
-            signatures_required: pczt.ironwood().actions().len() as u32,
+            signatures_present: facts.ironwood_sigs,
+            signatures_required: actions,
         });
     }
+    pools
+}
 
-    // Roles, by their footprints.
+fn infer_roles(pczt: &Pczt, facts: &BundleFacts, pools: &[PoolState]) -> Vec<Role> {
+    let global = pczt.global();
     let mut roles = vec![Role::Creator];
-    let any_data = has_transparent || has_sapling || has_orchard || has_ironwood;
+    let any_data =
+        facts.has_transparent || facts.has_sapling || facts.has_orchard || facts.has_ironwood;
     if any_data {
         roles.push(Role::Constructor);
     }
-    let shielded = has_sapling || has_orchard || has_ironwood;
+    let shielded = facts.has_sapling || facts.has_orchard || facts.has_ironwood;
     if (shielded && !global.shielded_modifiable())
         || (!shielded && !global.inputs_modifiable() && !global.outputs_modifiable())
     {
@@ -457,20 +492,30 @@ pub fn inspect(params: &ConsensusParams, pczt: &Pczt) -> Result<Inspection, TxEr
     if global.proprietary().contains_key(TAG_KEY_ID) {
         roles.push(Role::Updater);
     }
-    let proven = any_data && pools.iter().all(|p| p.proofs_present);
-    if proven {
+    if any_data && pools.iter().all(|p| p.proofs_present) {
         roles.push(Role::Prover);
     }
-    let signed = any_data
+    if any_data
         && pools
             .iter()
-            .all(|p| p.signatures_present >= p.signatures_required);
-    if signed {
+            .all(|p| p.signatures_present >= p.signatures_required)
+    {
         roles.push(Role::Signer);
     }
-    if has_transparent && t_finalized == pczt.transparent().inputs().len() as u32 {
+    if facts.has_transparent && facts.t_finalized == pczt.transparent().inputs().len() as u32 {
         roles.push(Role::SpendFinalizer);
     }
+    roles
+}
+
+/// The proposal the file implies, and the roles' progress. The anchor
+/// height and `min_confirmations` are not in a PCZT (only the anchor root
+/// is) and are reported as 0.
+pub fn inspect(params: &ConsensusParams, pczt: &Pczt) -> Result<Inspection, PcztError> {
+    let facts = extract_bundle_facts(pczt)?;
+    let summary = build_summary(params, pczt, &facts);
+    let pools = build_pool_states(pczt, &facts);
+    let roles = infer_roles(pczt, &facts, &pools);
     Ok(Inspection {
         summary,
         roles,
@@ -493,10 +538,10 @@ mod tests {
 
     #[test]
     fn garbage_is_not_a_pczt() {
-        assert!(matches!(parse(b""), Err(TxError::InvalidArgument(_))));
+        assert!(matches!(parse(b""), Err(PcztError::InvalidArgument(_))));
         assert!(matches!(
             parse(b"not a pczt at all"),
-            Err(TxError::InvalidArgument(_))
+            Err(PcztError::InvalidArgument(_))
         ));
     }
 }

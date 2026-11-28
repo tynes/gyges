@@ -120,7 +120,7 @@ impl Camera {
 
 impl FrameSource for Camera {
     fn next_frame(&mut self) -> Result<LumaFrame, QrError> {
-        let fail = |e: nokhwa::NokhwaError| QrError::Ur(format!("camera: {e}"));
+        let fail = |e: nokhwa::NokhwaError| QrError::Source(e.to_string());
         let buffer = self.inner.frame().map_err(fail)?;
         let image = buffer.decode_image::<LumaFormat>().map_err(fail)?;
         let (width, height) = (image.width() as usize, image.height() as usize);

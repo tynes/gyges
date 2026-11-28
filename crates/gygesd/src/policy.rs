@@ -109,14 +109,15 @@ pub(crate) const AIRGAPPED_METHODS: &[&str] = &[
 ];
 
 /// The `/gyges.v1.Gyges/` prefix of every Gyges RPC path.
-fn service_prefix() -> String {
-    format!("/{}/", gyges_proto::v1::gyges_server::SERVICE_NAME)
+fn service_prefix() -> &'static str {
+    static PREFIX: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PREFIX.get_or_init(|| format!("/{}/", gyges_proto::v1::gyges_server::SERVICE_NAME))
 }
 
 /// Whether an HTTP/2 request path may be served while air-gapped. Paths that
 /// do not belong to the Gyges service are left to tonic (`UNIMPLEMENTED`).
 pub(crate) fn allowed_when_airgapped(path: &str) -> bool {
-    match path.strip_prefix(service_prefix().as_str()) {
+    match path.strip_prefix(service_prefix()) {
         Some(method) => AIRGAPPED_METHODS.contains(&method),
         None => true,
     }

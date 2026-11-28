@@ -2,11 +2,6 @@
 //! then the broadcast. Where a signed transaction goes is the node's
 //! `sendrawtransaction`, or the fallback endpoint over Tor for `--via-tor`
 //! (docs/security.md §3 row 10).
-//!
-//! `SendTransaction`, `BroadcastPczt` and `CompleteKeystoneSign` all end
-//! here: [`verified`], then the wallet's own record of the transaction
-//! (`extract_and_store`, which each caller runs itself because a Keystone
-//! completion claims its session row first), then [`broadcast`].
 
 use std::sync::Arc;
 
@@ -19,37 +14,36 @@ use pczt::Pczt;
 use tonic::Status;
 use zcash_protocol::TxId;
 
-use crate::errors::{broadcast_error, tx_error};
+use crate::errors::{broadcast_error, db_error};
 use crate::keys::AUDIT_TARGET;
 use crate::service::DaemonState;
 use crate::sessions::set_session_state;
-use crate::wallet_rpc;
 
-/// The Verifier (Q-K7): `pczt` against the approved proposal, every change
-/// output against what the key owns (docs/security.md §6 item 8). Runs under
-/// the key's wallet lock, which reading the owner needs. The outer error is
-/// the wallet's (the key's typed error); the inner one is the Verifier's
-/// refusal, which each caller maps itself (`INVALID_ARGUMENT` for a file or
-/// a send, `HARDWARE_SIGNER` for a Keystone's answer).
-pub(crate) async fn verified(
-    state: &DaemonState,
-    key: &Arc<KeyEntry>,
+/// Outcome of verifying a signed PCZT against the approved proposal and key
+/// ownership inside an existing wallet borrow.
+pub(crate) enum VerifyOutcome {
+    Verified(Box<Pczt>),
+    Rejected(TxError),
+}
+
+/// Verify `pczt` against `expected` and `wallet`'s ownership inside an
+/// existing wallet borrow.
+pub(crate) fn verify_in_wallet(
+    params: &gyges_core::ConsensusParams,
+    wallet: &gyges_core::registry::Wallet,
     pczt: Pczt,
-    expected: Expected,
-) -> Result<Result<Pczt, TxError>, Status> {
-    let params = state.registry.params();
-    wallet_rpc(key, move |w| {
-        let owner = core_tx::Owner::of_wallet(&params, w)?;
-        Ok(core_tx::verify(pczt, &expected, &owner))
-    })
-    .await
+    expected: &Expected,
+) -> Result<VerifyOutcome, TxError> {
+    let owner = core_tx::Owner::of_wallet(params, wallet)?;
+    match core_tx::verify(pczt, expected, &owner) {
+        Ok(verified) => Ok(VerifyOutcome::Verified(Box::new(verified))),
+        Err(e) => Ok(VerifyOutcome::Rejected(e)),
+    }
 }
 
 /// Broadcast `raw` (the transaction `txid`) over `route`, record it on the
-/// session row when there is one (a `pczt create` file or a Keystone
-/// session), write the audit event and wake the sync scheduler. A failed
-/// broadcast leaves the row `Signed` with the node's text (or the error's,
-/// when the node gave none) and is returned.
+/// session row when there is one, write the audit event and wake the sync
+/// scheduler.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn broadcast(
     state: &DaemonState,
@@ -88,7 +82,7 @@ pub(crate) async fn broadcast(
             None,
         )
         .await
-        .map_err(|e| tx_error(e, key_id))?;
+        .map_err(|e| db_error(e, key_id))?;
     }
     tracing::info!(target: AUDIT_TARGET, key_id, event = "broadcast", via = route.name());
     tracing::info!(
@@ -106,34 +100,19 @@ pub(crate) fn connected_chain(
     state: &DaemonState,
     key_id: &str,
 ) -> Result<Arc<dyn ChainBackend>, Status> {
-    let refuse = |reason, detail: &str| GygesError::new(reason, detail).with_key(key_id);
-    let chain = state.chain.clone().ok_or_else(|| {
-        refuse(
-            ErrorReason::Airgapped,
-            "an air-gapped daemon cannot broadcast",
-        )
-    })?;
-    if !chain.status().connected {
-        return Err(refuse(
-            ErrorReason::NodeUnreachable,
-            "the node is not connected; the transaction could not be broadcast",
-        )
-        .into());
-    }
-    Ok(chain)
+    Ok(state.chain_for(key_id, true)?)
 }
 
 /// Where a transaction goes: the node's `sendrawtransaction`, or the
 /// fallback endpoint's `SendTransaction` for `--via-tor` and
-/// `broadcast_via_tor` (docs/security.md §3 row 10).
+/// `broadcast_via_tor`.
 #[derive(Clone)]
 pub(crate) enum Route {
     Node,
-    Endpoint(Arc<dyn gyges_chain::ChainBackend>),
+    Endpoint(Arc<dyn ChainBackend>),
 }
 
 impl Route {
-    /// The `via` field of the `broadcast` audit event.
     pub(crate) fn name(&self) -> &'static str {
         match self {
             Route::Node => "node",
@@ -141,10 +120,9 @@ impl Route {
         }
     }
 
-    /// Broadcast `raw` over this route; `node` is used for [`Route::Node`].
     pub(crate) async fn send(
         &self,
-        node: &Arc<dyn gyges_chain::ChainBackend>,
+        node: &Arc<dyn ChainBackend>,
         raw: Vec<u8>,
         key_id: &str,
     ) -> Result<(), GygesError> {
@@ -174,11 +152,6 @@ impl Route {
 }
 
 /// The route for a broadcast, decided before anything is proven or signed.
-/// `requested` is the request's `via_tor`; `broadcast_via_tor` in
-/// `config.toml` turns it on for every broadcast. Asking for Tor never falls
-/// back to the node: without a Tor endpoint the request is refused. A
-/// `use_tor = false` endpoint stands in on regtest only, as it does for
-/// backfill in CI (docs/testing.md §2).
 pub(crate) fn broadcast_route(
     state: &DaemonState,
     requested: bool,

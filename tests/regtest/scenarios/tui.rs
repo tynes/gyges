@@ -10,13 +10,13 @@
 //! node's mempool.
 
 use std::io::{Read as _, Write as _};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gyges_regtest::{
-    Fixture, PASSPHRASE, SPEND_CONFIG, binary, burn_t_address, fund_transparent, sweep_logs,
-    synced_key, transparent_receivers,
+    Fixture, PASSPHRASE, SPEND_CONFIG, burn_t_address, fund_transparent, sweep_logs, synced_key,
+    transparent_receivers,
 };
 
 /// A frame of the TUI on `tab`, after its first full load.
@@ -40,7 +40,7 @@ fn the_dashboard_shows_the_tip_the_wallet_and_a_receipt() {
     assert!(s.contains("synced"), "{s}");
     assert!(s.contains("total") && s.contains("0.00000000"), "{s}");
 
-    fund_transparent(&n, &fx, 100_000_000);
+    fund_transparent(&n, &fx, "main", 100_000_000);
 
     let s = dump(&fx, "overview");
     assert!(s.contains("transparent") && s.contains("1.00000000"), "{s}");
@@ -110,15 +110,9 @@ impl Pty {
         };
         let pty = nix::pty::openpty(Some(&size), None).unwrap();
         let slave = std::fs::File::from(pty.slave);
-        let child = Command::new(binary("gyges"))
-            .args(["--network", "regtest"])
-            .args(args)
-            .env("GYGES_HOME", fx.home())
+        let child = fx
+            .cli_command(Some("regtest"), args)
             .env("TERM", "xterm-256color")
-            .env_remove("GYGES_SOCKET")
-            .env_remove("GYGES_NETWORK")
-            .env_remove("GYGES_KEY")
-            .env_remove("GYGES_PASSPHRASE_FILE")
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave))
@@ -218,7 +212,7 @@ fn strip_escapes(s: &str) -> String {
 #[test]
 fn a_send_typed_into_the_tui_reaches_the_node() {
     let (n, fx, _pw) = synced_key(10, SPEND_CONFIG);
-    fund_transparent(&n, &fx, 100_000_000);
+    fund_transparent(&n, &fx, "main", 100_000_000);
     let to = burn_t_address();
 
     let mut tui = Pty::spawn(&fx, &["-k", "main", "tui", "--interval", "500ms"]);

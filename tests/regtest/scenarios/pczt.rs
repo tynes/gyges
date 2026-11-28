@@ -31,7 +31,7 @@ fn pczt_pipeline_over_files_and_pipes_through_the_binaries() {
     let (n, mut fx, pw) = synced_key(10, SPEND_CONFIG);
 
     // Fund 2 ZEC transparent and confirm it.
-    fund_transparent(&n, &fx, 200_000_000);
+    fund_transparent(&n, &fx, "main", 200_000_000);
     let t_addr = burn_t_address();
     let dir = fx.home().join("pczt");
     std::fs::create_dir_all(&dir).unwrap();
@@ -142,7 +142,7 @@ fn pczt_pipeline_over_files_and_pipes_through_the_binaries() {
     );
 
     // --- Pipe: create | prove | sign | broadcast, Ironwood spend ---------
-    wait_spendable(&fx);
+    wait_spendable(&fx, "main");
     let run = fx
         .gyges(&[
             "-k", "main", "pczt", "create", "--to", &t_addr, "--amount", "0.25",
@@ -237,8 +237,8 @@ fn airgapped_signer_only_daemon_signs_a_transparent_funded_file() {
     .env("GYGES_PASSPHRASE_FILE", &pw)
     .stdin(mnemonic)
     .ok();
-    wait_spendable(&fx);
-    fund_transparent(&n, &fx, 200_000_000);
+    wait_spendable(&fx, "main");
+    fund_transparent(&n, &fx, "main", 200_000_000);
     let t_addr = burn_t_address();
 
     let online = fx.home().join("pczt");

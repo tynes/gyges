@@ -21,16 +21,15 @@ use anyhow::anyhow;
 use clap::{Args, Subcommand};
 use gyges_proto::v1::{
     BroadcastPcztRequest, CombinePcztRequest, CompleteKeystoneSignResponse, CreatePcztRequest,
-    ErrorReason, GygesError, InspectPcztRequest, InspectPcztResponse, ListSigningSessionsRequest,
-    Network, PcztRole, Pool, ProvePcztRequest, SignPcztRequest, SigningSession, sign_pczt_event,
+    ErrorReason, GygesError, InspectPcztRequest, InspectPcztResponse, Network, PcztRole, Pool,
+    ProvePcztRequest, SignPcztRequest, SigningSession, sign_pczt_event,
 };
 
 use crate::amount::{MemoArg, ParsedAmount, parse_amount, parse_memo};
-use crate::balance::pool_name;
-use crate::client::Ctx;
+use crate::client::{Conn, Ctx};
+use crate::display::pool_name;
 use crate::exit::CliError;
-use crate::output::to_json;
-use crate::tx::{render_steps, satisfy, shown_key};
+use crate::tx::{render_steps, satisfy};
 
 #[derive(Debug, Subcommand)]
 pub enum PcztCmd {
@@ -234,7 +233,7 @@ fn deliver<T: serde::Serialize>(
     bytes: &[u8],
 ) -> Result<(), CliError> {
     if ctx.json {
-        println!("{}", to_json(resp)?);
+        ctx.emit_json(resp)?;
         if file_arg(out).is_none() {
             return Ok(());
         }
@@ -369,7 +368,7 @@ async fn sign(ctx: &Ctx, args: SignArgs) -> Result<(), CliError> {
     }
     let bytes = read_pczt(args.io.file.as_deref())?;
     let mut conn = ctx.connect().await?;
-    let key = shown_key(&ctx.key, &conn);
+    let key = conn.effective_key(&ctx.key).to_string();
     let mut stream = conn
         .client
         .sign_pczt(SignPcztRequest {
@@ -438,16 +437,8 @@ fn session_arg(session: Option<String>, what: &'static str) -> Result<String, Cl
 }
 
 /// The pending Keystone session `session_id`, from any key.
-async fn pending_session(ctx: &Ctx, session_id: &str) -> Result<SigningSession, CliError> {
-    let mut conn = ctx.connect().await?;
-    let all = conn
-        .client
-        .list_signing_sessions(ListSigningSessionsRequest {
-            key_id: String::new(),
-            include_finished: false,
-        })
-        .await?
-        .into_inner();
+async fn pending_session(conn: &mut Conn, session_id: &str) -> Result<SigningSession, CliError> {
+    let all = conn.list_sessions("", false).await?;
     all.sessions
         .into_iter()
         .find(|s| s.session_id == session_id && !s.payload.is_empty())
@@ -471,7 +462,8 @@ async fn qr_export(ctx: &Ctx, args: QrExportArgs) -> Result<(), CliError> {
         ));
     }
     let session_id = session_arg(args.session, "pczt qr-export without --session")?;
-    let session = pending_session(ctx, &session_id).await?;
+    let mut conn = ctx.connect().await?;
+    let session = pending_session(&mut conn, &session_id).await?;
     let frames = crate::keystone::frames(session.kind(), &session.payload)?;
     if let Some(path) = &args.out {
         let lines = crate::keystone::frame_lines(frames)?;
@@ -486,8 +478,7 @@ async fn qr_export(ctx: &Ctx, args: QrExportArgs) -> Result<(), CliError> {
     if ctx.json {
         let lines = crate::keystone::frame_lines(frames)?;
         let v = serde_json::json!({ "session_id": session_id, "frames": lines });
-        println!("{}", to_json(&v)?);
-        return Ok(());
+        return ctx.emit_json(&v);
     }
     if !crate::keystone::can_animate(ctx) {
         for line in crate::keystone::frame_lines(frames)? {
@@ -503,10 +494,11 @@ async fn qr_export(ctx: &Ctx, args: QrExportArgs) -> Result<(), CliError> {
 /// (feature `camera`), through `CompleteKeystoneSign`; prints the txid.
 async fn qr_scan(ctx: &Ctx, args: QrScanArgs) -> Result<(), CliError> {
     let session_id = session_arg(args.session, "pczt qr-scan without --session")?;
-    let session = pending_session(ctx, &session_id).await?;
+    let mut conn = ctx.connect().await?;
+    let session = pending_session(&mut conn, &session_id).await?;
     let (_, answer) = crate::keystone::ur_types(session.kind())?;
     let cbor = crate::keystone::scan(args.camera, answer, &session.payload, args.timeout).await?;
-    let resp = crate::keystone::complete(ctx, &session_id, cbor).await?;
+    let resp = conn.complete_keystone_sign(&session_id, cbor).await?;
     print_completed(ctx, &session_id, &resp)
 }
 
@@ -515,7 +507,8 @@ async fn qr_scan(ctx: &Ctx, args: QrScanArgs) -> Result<(), CliError> {
 /// the broadcast txid.
 async fn qr_import(ctx: &Ctx, args: QrImportArgs) -> Result<(), CliError> {
     let session_id = session_arg(args.session, "pczt qr-import without --session")?;
-    let session = pending_session(ctx, &session_id).await?;
+    let mut conn = ctx.connect().await?;
+    let session = pending_session(&mut conn, &session_id).await?;
     let (_, answer) = crate::keystone::ur_types(session.kind())?;
     let text = if !args.frames.is_empty() {
         args.frames.join("\n")
@@ -527,7 +520,7 @@ async fn qr_import(ctx: &Ctx, args: QrImportArgs) -> Result<(), CliError> {
         s
     };
     let cbor = crate::keystone::assemble(text.lines(), answer)?;
-    let resp = crate::keystone::complete(ctx, &session_id, cbor).await?;
+    let resp = conn.complete_keystone_sign(&session_id, cbor).await?;
     print_completed(ctx, &session_id, &resp)
 }
 

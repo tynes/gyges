@@ -2,26 +2,6 @@
 //! docs/interface.md API `ListNotes`, `ListTransactions`, `GetTransactionStatus`): the
 //! decrypted notes and UTXOs, and the transaction history with each
 //! transaction's outputs.
-//!
-//! Upstream offers transaction summaries (`transaction_history_summaries`,
-//! accounting as in `v_transactions`) but no production API for notes or
-//! per-transaction outputs. Those are read from upstream's documented views
-//! (`v_received_outputs`, `v_received_output_spends`, `v_tx_outputs`)
-//! through the extension handle (`crate::db::history`).
-//!
-//! Two definitions the views leave to the reader:
-//! * a note is **spent** when a transaction spending it is mined, or is
-//!   unmined and not yet expired (upstream's own rule for spendability); a
-//!   note received in an unmined transaction that has expired is not
-//!   listed at all;
-//! * a shielded note is **witness-ready** when it is mined at or below the
-//!   wallet's fully scanned height and has a commitment tree position, the
-//!   two things a spend's witness needs; a UTXO when it is mined.
-//!
-//! Compact blocks carry no memos, so a received note shows its memo when
-//! the wallet holds the full transaction: always for the wallet's own sends
-//! (their `sent_notes` row is the fallback), for incoming payments once
-//! transaction enhancement fetches them (not yet).
 
 use zcash_client_backend::data_api::WalletRead as _;
 use zcash_protocol::memo::{Memo, MemoBytes};
@@ -29,10 +9,23 @@ use zcash_protocol::memo::{Memo, MemoBytes};
 use crate::Pool;
 use crate::db::{self, with_db};
 use crate::registry::Wallet;
-use crate::tx::{TxError, account_of, internal};
+use crate::tx::account_of;
 
 /// Bytes of a text memo shown in a note listing (`Note.memo_preview`).
 pub const MEMO_PREVIEW_BYTES: usize = 64;
+
+/// Why a wallet history query failed.
+#[derive(Debug, thiserror::Error)]
+pub enum HistoryError {
+    #[error("{0}")]
+    InvalidArgument(String),
+    #[error("{0}")]
+    Internal(String),
+}
+
+fn internal(context: &str, e: impl std::fmt::Display) -> HistoryError {
+    HistoryError::Internal(format!("{context}: {e}"))
+}
 
 /// Upstream's pool code in its views (`0` transparent, `2` Sapling, `3`
 /// Orchard, `4` Ironwood); not the wire enum.
@@ -81,8 +74,7 @@ pub struct TxOutput {
     pub value: u64,
     pub is_change: bool,
     pub is_ephemeral: bool,
-    /// The memo's text for a text memo, its raw bytes otherwise; empty for
-    /// none.
+    /// The memo's text for a text memo, its raw bytes otherwise; empty for none.
     pub memo: Vec<u8>,
 }
 
@@ -104,10 +96,6 @@ pub struct TxRow {
     pub outputs: Vec<TxOutput>,
     /// Position in its block, for ordering.
     pub tx_index: Option<u32>,
-}
-
-fn txid_from_hex(s: &str) -> Option<[u8; 32]> {
-    hex::decode(s).ok()?.try_into().ok()
 }
 
 fn memo_from_hex(s: &str) -> Option<Memo> {
@@ -143,7 +131,7 @@ fn memo_bytes(memo: Option<&Memo>) -> Vec<u8> {
 }
 
 /// The wallet's tip and fully scanned height, 0 before the first scan.
-fn heights(wallet: &Wallet) -> Result<(u32, u32), TxError> {
+fn heights(wallet: &Wallet) -> Result<(u32, u32), HistoryError> {
     let tip = wallet
         .chain_height()
         .map_err(|e| internal("chain height", e))?
@@ -159,13 +147,13 @@ fn heights(wallet: &Wallet) -> Result<(u32, u32), TxError> {
 const EPHEMERAL_SCOPE: i64 = 2;
 
 /// Every note and UTXO the account received, oldest first (unmined last).
-pub fn notes(wallet: &mut Wallet) -> Result<Vec<NoteRow>, TxError> {
+pub fn notes(wallet: &mut Wallet) -> Result<Vec<NoteRow>, HistoryError> {
     let (tip, scanned) = heights(wallet)?;
     let raw = with_db(wallet, |db| db::history::received_outputs(db, tip))
         .map_err(|e| internal("reading the wallet", e))?;
     let mut out = Vec::with_capacity(raw.len());
     for r in raw {
-        let (Some(pool), Some(txid)) = (pool_of_code(r.pool), txid_from_hex(&r.txid)) else {
+        let (Some(pool), Some(txid)) = (pool_of_code(r.pool), crate::decode_hex_32(&r.txid)) else {
             continue;
         };
         let mined_scanned = r.height.is_some_and(|h| h <= scanned);
@@ -181,7 +169,7 @@ pub fn notes(wallet: &mut Wallet) -> Result<Vec<NoteRow>, TxError> {
             value: r.value,
             height: r.height,
             memo_preview: memo_preview(memo.as_ref()),
-            spent_txid: r.spent.as_deref().and_then(txid_from_hex),
+            spent_txid: r.spent.as_deref().and_then(crate::decode_hex_32),
             witness_ready,
             ephemeral: r.scope == Some(EPHEMERAL_SCOPE),
             is_change: r.change.unwrap_or(0) != 0,
@@ -191,11 +179,11 @@ pub fn notes(wallet: &mut Wallet) -> Result<Vec<NoteRow>, TxError> {
     Ok(out)
 }
 
-/// The account's transactions, newest first: unmined ones (by the time the
-/// wallet built them) before mined ones (by height, then position in the
-/// block). Upstream returns them unordered.
-fn sorted_summaries(wallet: &Wallet) -> Result<Vec<TxRow>, TxError> {
-    let account = account_of(wallet)?;
+/// The account's transactions without per-output details, newest first.
+/// Cheap enough for `WatchEvents` polling where memos and output lists are
+/// not needed.
+pub fn transaction_summaries(wallet: &Wallet) -> Result<Vec<TxRow>, HistoryError> {
+    let account = account_of(wallet).map_err(|e| HistoryError::Internal(e.to_string()))?;
     let summaries = wallet
         .transaction_history_summaries(account)
         .map_err(|e| internal("transaction history", e))?;
@@ -230,22 +218,24 @@ fn sorted_summaries(wallet: &Wallet) -> Result<Vec<TxRow>, TxError> {
 }
 
 /// Fill in each row's outputs with one read over `v_tx_outputs`.
-fn add_outputs(wallet: &mut Wallet, rows: &mut [TxRow]) -> Result<(), TxError> {
+fn add_outputs(wallet: &mut Wallet, rows: &mut [TxRow]) -> Result<(), HistoryError> {
     if rows.is_empty() {
         return Ok(());
     }
     let txids: Vec<[u8; 32]> = rows.iter().map(|r| r.txid).collect();
+    let index: std::collections::HashMap<[u8; 32], usize> =
+        rows.iter().enumerate().map(|(i, r)| (r.txid, i)).collect();
     let raw = with_db(wallet, |db| db::history::tx_outputs(db, &txids))
         .map_err(|e| internal("reading the wallet", e))?;
     for o in raw {
-        let (Some(pool), Some(txid)) = (pool_of_code(o.pool), txid_from_hex(&o.txid)) else {
+        let (Some(pool), Some(txid)) = (pool_of_code(o.pool), crate::decode_hex_32(&o.txid)) else {
             continue;
         };
-        let Some(row) = rows.iter_mut().find(|r| r.txid == txid) else {
+        let Some(&idx) = index.get(&txid) else {
             continue;
         };
         let memo = memo_from_hex(&o.memo);
-        row.outputs.push(TxOutput {
+        rows[idx].outputs.push(TxOutput {
             pool,
             address: o.address,
             value: o.value,
@@ -264,13 +254,13 @@ pub fn transactions(
     wallet: &mut Wallet,
     limit: usize,
     before: Option<[u8; 32]>,
-) -> Result<Vec<TxRow>, TxError> {
-    let all = sorted_summaries(wallet)?;
+) -> Result<Vec<TxRow>, HistoryError> {
+    let all = transaction_summaries(wallet)?;
     let start = match before {
         None => 0,
         Some(id) => {
             all.iter().position(|r| r.txid == id).ok_or_else(|| {
-                TxError::InvalidArgument("before_txid is not a transaction of this key".into())
+                HistoryError::InvalidArgument("before_txid is not a transaction of this key".into())
             })? + 1
         }
     };
@@ -280,8 +270,8 @@ pub fn transactions(
 }
 
 /// One transaction of the account, with its outputs, if the wallet has it.
-pub fn transaction(wallet: &mut Wallet, txid: [u8; 32]) -> Result<Option<TxRow>, TxError> {
-    let Some(row) = sorted_summaries(wallet)?
+pub fn transaction(wallet: &mut Wallet, txid: [u8; 32]) -> Result<Option<TxRow>, HistoryError> {
+    let Some(row) = transaction_summaries(wallet)?
         .into_iter()
         .find(|r| r.txid == txid)
     else {
@@ -312,7 +302,7 @@ mod tests {
         assert_eq!(memo_preview(Some(&text("hello"))), "hello");
         assert_eq!(memo_preview(None), "");
         assert_eq!(memo_preview(Some(&Memo::Empty)), "");
-        let long = "é".repeat(40); // 80 bytes
+        let long = "é".repeat(40);
         let p = memo_preview(Some(&text(&long)));
         assert_eq!(p.len(), 64);
         assert!(long.starts_with(&p));
@@ -324,9 +314,9 @@ mod tests {
 
     #[test]
     fn hex_round_trips() {
-        assert_eq!(txid_from_hex(&"ab".repeat(32)), Some([0xab; 32]));
-        assert_eq!(txid_from_hex(""), None);
-        assert_eq!(txid_from_hex("abcd"), None);
+        assert_eq!(crate::decode_hex_32(&"ab".repeat(32)), Some([0xab; 32]));
+        assert_eq!(crate::decode_hex_32(""), None);
+        assert_eq!(crate::decode_hex_32("abcd"), None);
         assert!(memo_from_hex("").is_none());
         let mut empty = vec![0xf6];
         empty.resize(512, 0);

@@ -4,9 +4,9 @@
 
 use std::time::Duration;
 
-use gyges_proto::v1::{WalletEvent, WatchEventsRequest, wallet_event};
+use gyges_proto::v1::{ErrorReason, WalletEvent, WatchEventsRequest, wallet_event};
 
-use super::*;
+use crate::harness::*;
 
 /// The next event, or `None` after `within`.
 async fn next(
@@ -87,7 +87,6 @@ async fn watch_events_opens_with_the_state_and_announces_a_payment() {
         .await
         .unwrap_err();
     assert_eq!(reason(&err), ErrorReason::KeyNotFound);
-    running.task.abort();
 }
 
 #[tokio::test]
@@ -99,5 +98,4 @@ async fn watch_events_is_refused_air_gapped() {
         .await
         .unwrap_err();
     assert_eq!(reason(&err), ErrorReason::Airgapped);
-    running.task.abort();
 }

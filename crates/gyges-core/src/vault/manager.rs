@@ -97,11 +97,24 @@ pub struct UnlockState {
     pub expires_at: SystemTime,
 }
 
+enum UnlockGrant {
+    Connection { conn: ConnId, token: Token },
+    Daemon,
+}
+
+impl UnlockGrant {
+    fn scope(&self) -> Scope {
+        match self {
+            UnlockGrant::Connection { conn, .. } => Scope::Connection(*conn),
+            UnlockGrant::Daemon => Scope::Daemon,
+        }
+    }
+}
+
 struct Unlock {
     key_id: String,
-    scope: Scope,
-    token: Option<Token>,
-    entropy: Entropy,
+    grant: UnlockGrant,
+    entropy: Arc<Entropy>,
     idle: Duration,
     last_used: Instant,
 }
@@ -273,13 +286,24 @@ impl VaultManager {
         ttl: Option<Duration>,
         now: Instant,
     ) -> Result<Unlocked, VaultError> {
-        let entropy = self.verify_passphrase_at(key, passphrase, now)?;
+        let entropy = Arc::new(self.verify_passphrase_at(key, passphrase, now)?);
         let idle = ttl.filter(|d| !d.is_zero()).unwrap_or(self.unlock_ttl);
-        let token = matches!(scope, Scope::Connection(_)).then(Token::random);
+        let (grant, token) = match scope {
+            Scope::Connection(conn) => {
+                let token = Token::random();
+                (
+                    UnlockGrant::Connection {
+                        conn,
+                        token: token.clone(),
+                    },
+                    Some(token),
+                )
+            }
+            Scope::Daemon => (UnlockGrant::Daemon, None),
+        };
         let unlock = Unlock {
             key_id: key.key_id().to_string(),
-            scope,
-            token: token.clone(),
+            grant,
             entropy,
             idle,
             last_used: now,
@@ -290,7 +314,7 @@ impl VaultManager {
         if scope == Scope::Daemon {
             inner
                 .unlocks
-                .retain(|u| !(u.key_id == key.key_id() && u.scope == Scope::Daemon));
+                .retain(|u| !(u.key_id == key.key_id() && matches!(u.grant, UnlockGrant::Daemon)));
         }
         inner.unlocks.push(unlock);
         tracing::info!(
@@ -308,6 +332,7 @@ impl VaultManager {
 
     /// Run `f` with the entropy of an unlock that `auth` is entitled to,
     /// refreshing its idle timer. `Err(Locked)` when there is none.
+    /// The manager lock is released before calling `f`.
     pub fn with_entropy<T>(
         &self,
         key_id: &str,
@@ -324,22 +349,26 @@ impl VaultManager {
         now: Instant,
         f: impl FnOnce(&Entropy) -> T,
     ) -> Result<T, VaultError> {
-        let mut inner = self.inner();
-        inner.evict_expired(now);
-        let unlock = inner.unlocks.iter_mut().find(|u| {
-            u.key_id == key_id
-                && match (&auth, u.scope, &u.token) {
-                    (Auth::Token { conn, token }, Scope::Connection(c), Some(t)) => {
-                        *conn == c && t.matches(token)
+        let entropy = {
+            let mut inner = self.inner();
+            inner.evict_expired(now);
+            let unlock = inner.unlocks.iter_mut().find(|u| {
+                u.key_id == key_id
+                    && match (&auth, &u.grant) {
+                        (
+                            Auth::Token { conn, token },
+                            UnlockGrant::Connection { conn: c, token: t },
+                        ) => conn == c && t.matches(token),
+                        // A token holder may also use a daemon-wide unlock.
+                        (_, UnlockGrant::Daemon) => true,
+                        _ => false,
                     }
-                    // A token holder may also use a daemon-wide unlock.
-                    (_, Scope::Daemon, _) => true,
-                    _ => false,
-                }
-        });
-        let u = unlock.ok_or(VaultError::Locked)?;
-        u.last_used = now;
-        Ok(f(&u.entropy))
+            });
+            let u = unlock.ok_or(VaultError::Locked)?;
+            u.last_used = now;
+            u.entropy.clone()
+        };
+        Ok(f(&entropy))
     }
 
     /// Drop every unlock of `key_id`. Returns whether there was one.
@@ -371,7 +400,9 @@ impl VaultManager {
     pub fn connection_closed(&self, conn: ConnId) {
         let mut inner = self.inner();
         let before = inner.unlocks.len();
-        inner.unlocks.retain(|u| u.scope != Scope::Connection(conn));
+        inner
+            .unlocks
+            .retain(|u| u.grant.scope() != Scope::Connection(conn));
         let dropped = before - inner.unlocks.len();
         if dropped > 0 {
             tracing::debug!(conn = conn.0, dropped, "connection closed; unlocks dropped");
@@ -396,10 +427,10 @@ impl VaultManager {
         inner
             .unlocks
             .iter()
-            .filter(|u| u.scope == Scope::Daemon)
+            .filter(|u| matches!(u.grant, UnlockGrant::Daemon))
             .map(|u| UnlockState {
                 key_id: u.key_id.clone(),
-                scope: u.scope,
+                scope: u.grant.scope(),
                 expires_at: u.expires_at_system(now),
             })
             .collect()

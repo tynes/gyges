@@ -30,6 +30,7 @@
 mod backfill;
 mod broadcast;
 mod conn;
+mod convert;
 mod errors;
 mod events;
 mod keys;
@@ -51,7 +52,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use gyges_chain::{ArtiTorLwdBackend, BlockDb, ChainBackend, Transport, ZakuraRpcBackend};
+use gyges_chain::{
+    ArtiTorLwdBackend, BlockDb, FallbackBackend, LocalNodeBackend, Transport, ZakuraRpcBackend,
+};
 use gyges_core::{Config, Home, KeyRegistry, Network, VaultManager, perms};
 use gyges_proto::v1::gyges_server::GygesServer;
 use tokio::net::UnixListener;
@@ -75,6 +78,61 @@ pub(crate) fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Tracks in-flight operations keyed by `K`, releasing each entry via an RAII
+/// [`InFlightClaim`] guard so cancellations and panics never wedge an id.
+pub(crate) struct InFlightSet<K: Ord> {
+    inner: Arc<std::sync::Mutex<std::collections::BTreeSet<K>>>,
+}
+
+impl<K: Ord> Default for InFlightSet<K> {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new())),
+        }
+    }
+}
+
+impl<K: Ord> std::fmt::Debug for InFlightSet<K> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InFlightSet")
+            .field("len", &lock(&self.inner).len())
+            .finish()
+    }
+}
+
+impl<K: Ord + Clone> InFlightSet<K> {
+    /// Claim `key`, returning a guard that removes it on drop, or `None` if
+    /// already claimed.
+    pub(crate) fn claim(&self, key: K) -> Option<InFlightClaim<K>> {
+        lock(&self.inner)
+            .insert(key.clone())
+            .then(|| InFlightClaim {
+                inner: self.inner.clone(),
+                key,
+            })
+    }
+
+    pub(crate) fn contains(&self, key: &K) -> bool {
+        lock(&self.inner).contains(key)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        lock(&self.inner).len()
+    }
+}
+
+/// RAII claim into an [`InFlightSet`]; removes `key` on drop.
+pub(crate) struct InFlightClaim<K: Ord> {
+    inner: Arc<std::sync::Mutex<std::collections::BTreeSet<K>>>,
+    key: K,
+}
+
+impl<K: Ord> Drop for InFlightClaim<K> {
+    fn drop(&mut self) {
+        lock(&self.inner).remove(&self.key);
+    }
+}
+
 /// The error a wallet task returns when the profile has no wallet or the
 /// blocking task fails.
 pub(crate) trait WalletTaskError: Send + 'static {
@@ -90,6 +148,56 @@ impl WalletTaskError for gyges_core::TxError {
 impl WalletTaskError for gyges_core::SyncError {
     fn wallet_task(detail: String) -> Self {
         Self::Wallet(detail)
+    }
+}
+
+impl WalletTaskError for gyges_core::AddressError {
+    fn wallet_task(detail: String) -> Self {
+        Self::Internal(detail)
+    }
+}
+
+impl WalletTaskError for gyges_core::HistoryError {
+    fn wallet_task(detail: String) -> Self {
+        Self::Internal(detail)
+    }
+}
+
+impl WalletTaskError for gyges_core::PcztError {
+    fn wallet_task(detail: String) -> Self {
+        Self::Internal(detail)
+    }
+}
+
+impl WalletTaskError for gyges_core::db::DbError {
+    fn wallet_task(detail: String) -> Self {
+        Self::Internal(detail)
+    }
+}
+
+impl WalletTaskError for gyges_core::vault::VaultError {
+    fn wallet_task(detail: String) -> Self {
+        Self::Io {
+            context: "vault task",
+            source: std::io::Error::other(detail),
+        }
+    }
+}
+
+impl WalletTaskError for gyges_core::RegistryError {
+    fn wallet_task(detail: String) -> Self {
+        Self::Io {
+            context: "registry task",
+            path: std::path::PathBuf::new(),
+            source: std::io::Error::other(detail),
+        }
+    }
+}
+
+impl WalletTaskError for tonic::Status {
+    fn wallet_task(detail: String) -> Self {
+        gyges_proto::v1::GygesError::new(gyges_proto::v1::ErrorReason::Internal, detail)
+            .into_status()
     }
 }
 
@@ -119,6 +227,20 @@ pub(crate) async fn with_wallet<T: Send + 'static, E: WalletTaskError>(
     .await
 }
 
+/// Run `f` on one of the key's read-only wallet handles on a blocking thread.
+pub(crate) async fn with_reader<T: Send + 'static, E: WalletTaskError>(
+    key: &Arc<gyges_core::KeyEntry>,
+    f: impl FnOnce(&mut gyges_core::registry::Wallet) -> Result<T, E> + Send + 'static,
+) -> Result<T, E> {
+    let entry = key.clone();
+    blocking(move || match entry.with_reader(f) {
+        Some(Ok(out)) => out,
+        Some(Err(e)) => Err(E::wallet_task(e.to_string())),
+        None => Err(E::wallet_task("this profile has no wallet".into())),
+    })
+    .await
+}
+
 /// [`with_wallet`] for work that moves the key's scan position (scans,
 /// rewinds) or reads it fresh (`WalletView::read`): the position the key
 /// publishes for `ListKeys` and `GetInfo` is refreshed before the lock is
@@ -140,28 +262,25 @@ pub(crate) async fn with_scan_wallet<T: Send + 'static, E: WalletTaskError>(
 /// (`KeyEntry::with_reader`): for RPCs that only read, which then see the
 /// last committed state instead of waiting for a scan batch or a send to
 /// release the wallet. `f` must not write; the handle refuses it.
-pub(crate) async fn read_rpc<T: Send + 'static>(
+pub(crate) async fn read_rpc<T: Send + 'static, E: WalletTaskError>(
     key: &Arc<gyges_core::KeyEntry>,
-    f: impl FnOnce(&mut gyges_core::registry::Wallet) -> Result<T, gyges_core::TxError> + Send + 'static,
-) -> Result<T, tonic::Status> {
+    f: impl FnOnce(&mut gyges_core::registry::Wallet) -> Result<T, E> + Send + 'static,
+) -> Result<T, tonic::Status>
+where
+    Result<T, E>: errors::ForKey<T>,
+{
     use errors::ForKey as _;
-    let entry = key.clone();
-    blocking(move || match entry.with_reader(f) {
-        Some(Ok(out)) => out,
-        Some(Err(e)) => Err(gyges_core::TxError::Internal(e.to_string())),
-        None => Err(gyges_core::TxError::wallet_task(
-            "this profile has no wallet".into(),
-        )),
-    })
-    .await
-    .for_key(key.key_id())
+    with_reader(key, f).await.for_key(key.key_id())
 }
 
 /// [`with_wallet`] for an RPC: a failure is the key's typed error.
-pub(crate) async fn wallet_rpc<T: Send + 'static>(
+pub(crate) async fn wallet_rpc<T: Send + 'static, E: WalletTaskError>(
     key: &Arc<gyges_core::KeyEntry>,
-    f: impl FnOnce(&mut gyges_core::registry::Wallet) -> Result<T, gyges_core::TxError> + Send + 'static,
-) -> Result<T, tonic::Status> {
+    f: impl FnOnce(&mut gyges_core::registry::Wallet) -> Result<T, E> + Send + 'static,
+) -> Result<T, tonic::Status>
+where
+    Result<T, E>: errors::ForKey<T>,
+{
     use errors::ForKey as _;
     with_wallet(key, f).await.for_key(key.key_id())
 }
@@ -190,7 +309,7 @@ pub struct Options {
     pub allowed_uids: Vec<u32>,
     /// The node backend. `None` means "build a `ZakuraRpcBackend` from the
     /// configuration" (or nothing, when air-gapped); tests inject a fake.
-    pub chain: Option<Arc<dyn ChainBackend>>,
+    pub chain: Option<Arc<dyn LocalNodeBackend>>,
     /// The in-memory log tail `StreamLogs` serves. `main` creates it before
     /// installing the subscriber; `None` means an empty hub that nothing
     /// feeds (tests that install no capture layer).
@@ -339,7 +458,7 @@ impl Daemon {
             }
         }
         let vault = VaultManager::new(&config.vault);
-        let chain: Option<Arc<dyn ChainBackend>> = match opts.chain {
+        let chain: Option<Arc<dyn LocalNodeBackend>> = match opts.chain {
             Some(injected) => Some(injected),
             None if config.airgapped => None,
             None => Some(Arc::new(
@@ -351,7 +470,9 @@ impl Daemon {
                 .context("cannot set up the node backend")?,
             )),
         };
-        let fallback = if config.airgapped || !config.fallback_lightwalletd.enabled {
+        let fallback: Option<Arc<dyn FallbackBackend>> = if config.airgapped
+            || !config.fallback_lightwalletd.enabled
+        {
             None
         } else {
             let fb = &config.fallback_lightwalletd;
@@ -398,10 +519,9 @@ impl Daemon {
             opts.log_hub.unwrap_or_default(),
         ));
         if let Some(fallback) = &state.fallback {
-            state.fallback_trust.load(
-                backfill::trust_path(&home.network_dir(network)),
-                &fallback.endpoint(),
-            );
+            state
+                .fallback_trust
+                .load(home.fallback_trust_path(network), &fallback.endpoint());
         }
         Ok(Self {
             home,
